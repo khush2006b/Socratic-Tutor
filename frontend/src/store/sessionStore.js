@@ -166,19 +166,23 @@ const useSessionStore = create((set, get) => ({
     set((s) => ({ streamingContent: s.streamingContent + chunk })),
 
   finalizeStream: () =>
-    set((s) => ({
-      isStreaming: false,
-      streamingContent: '',
-      messages: [
-        ...s.messages,
-        {
-          id: crypto.randomUUID(),
-          role: 'tutor',
-          content: s.streamingContent,
-          timestamp: new Date().toISOString(),
-        },
-      ],
-    })),
+    set((s) => {
+      const base = { isStreaming: false, streamingContent: '' };
+      // Only add a message if there's actual content (prevents empty bubbles on error)
+      if (!s.streamingContent.trim()) return base;
+      return {
+        ...base,
+        messages: [
+          ...s.messages,
+          {
+            id: crypto.randomUUID(),
+            role: 'tutor',
+            content: s.streamingContent,
+            timestamp: new Date().toISOString(),
+          },
+        ],
+      };
+    }),
 
   /* ── Tag event handler ────────────────────────────────────── */
 

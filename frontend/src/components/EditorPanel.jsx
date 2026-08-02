@@ -146,16 +146,42 @@ export default function EditorPanel() {
   const [showIO, setShowIO]       = useState(false);
 
   const editorRef   = useRef(null);
+  const codeBuffers = useRef({});    // { language: code } — preserves code per language
+  const lastProblemId = useRef(null); // track which problem's starter code was loaded
 
-  /* Sync starter code when problem or language changes */
+  /* Sync starter code ONLY when the problem changes, not on language switch */
   useEffect(() => {
-    if (problem?.starterCode?.[language]) {
-      setCode(problem.starterCode[language]);
+    if (problem?.id && problem.id !== lastProblemId.current) {
+      // New problem loaded — reset all buffers with starter code
+      lastProblemId.current = problem.id;
+      codeBuffers.current = {};
+      const starter = problem.starterCode?.[language] ?? '';
+      setCode(starter);
+      codeBuffers.current[language] = starter;
       setStdout('');
       setStderr('');
       setExitCode(null);
     }
-  }, [problem?.id, language]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [problem?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /* On language switch: save current code, restore target language's buffer */
+  useEffect(() => {
+    if (!problem?.id) return;
+    // Restore saved code for this language, or use starter code
+    const saved = codeBuffers.current[language];
+    if (saved !== undefined) {
+      setCode(saved);
+    } else {
+      const starter = problem?.starterCode?.[language] ?? '';
+      setCode(starter);
+      codeBuffers.current[language] = starter;
+    }
+  }, [language]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /* Keep buffer in sync as user types */
+  const handleCodeChangeInner = useCallback((value = '') => {
+    codeBuffers.current[language] = value;
+  }, [language]);
 
   /* Register custom theme once Monaco is ready */
   const handleEditorMount = useCallback((editor, monaco) => {
@@ -166,7 +192,8 @@ export default function EditorPanel() {
 
   const handleCodeChange = useCallback((value = '') => {
     setCode(value);
-  }, [setCode]);
+    codeBuffers.current[language] = value;
+  }, [setCode, language]);
 
   const handleLanguageChange = useCallback((e) => {
     setLanguage(e.target.value);

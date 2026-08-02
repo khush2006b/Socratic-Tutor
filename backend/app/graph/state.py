@@ -28,6 +28,7 @@ class TutorState(TypedDict):
     grounding_json: dict              # structured problem knowledge (authoritative)
     student_grounding: dict           # per-session student state vs grounding
     drift_warnings: list              # grounding conflicts detected in tutor response
+    drift_retry_count: int            # how many times we've regenerated due to drift (max 1)
     error: Optional[str]
 
 

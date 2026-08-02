@@ -111,6 +111,7 @@ export default function ProblemPanel({ isCollapsed, onToggleCollapse }) {
       }
 
       setProblem(result);
+      setActiveExample(0);    // Reset example tab to avoid out-of-bounds crash
       setNumberInput('');
       setTextInput('');
       setImageFile(null);

@@ -23,6 +23,11 @@
 
 import { useState, useRef, useCallback, useEffect } from 'react';
 
+/* Dev-only logger — silenced in production */
+const isDev = import.meta.env.DEV;
+const log  = (...args) => isDev && console.log('[VoiceInput]', ...args);
+const warn = (...args) => isDev && console.warn('[VoiceInput]', ...args);
+
 const DEFAULT_LANG       = 'en-US';
 const SILENCE_TIMEOUT_MS = 2000; // 2s of no new results after speech = submit
 
@@ -87,11 +92,11 @@ export function useVoiceInput({
   // ── Start ──────────────────────────────────────────────────────
   const startListening = useCallback(() => {
     if (!isSupported) {
-      console.warn('[Voice] Web Speech API not supported in this browser');
+      warn('[Voice] Web Speech API not supported in this browser');
       return;
     }
     if (isListeningRef.current) {
-      console.warn('[Voice] Already listening — skipping start');
+      warn('[Voice] Already listening — skipping start');
       return;
     }
 
@@ -116,7 +121,7 @@ export function useVoiceInput({
 
     // ── onstart ────────────────────────────────────────────
     recognition.onstart = () => {
-      console.log('[Voice] ✅ Mic opened — listening');
+      log('[Voice] ✅ Mic opened — listening');
       isListeningRef.current = true;
       setIsListening(true);
       setError(null);
@@ -124,12 +129,12 @@ export function useVoiceInput({
 
     // ── onaudiostart — browser got mic access ──────────────
     recognition.onaudiostart = () => {
-      console.log('[Voice] 🎤 Audio stream started');
+      log('[Voice] 🎤 Audio stream started');
     };
 
     // ── onspeechstart — speech detected ────────────────────
     recognition.onspeechstart = () => {
-      console.log('[Voice] 🗣️ Speech detected');
+      log('[Voice] 🗣️ Speech detected');
     };
 
     // ── onresult — accumulate results, manage silence timer
@@ -162,7 +167,7 @@ export function useVoiceInput({
       const combined = (currentFinal + ' ' + currentInterim).trim();
       if (combined) {
         silenceTimerRef.current = setTimeout(() => {
-          console.log('[Voice] 🔇 Silence detected — submitting:', combined);
+          log('[Voice] 🔇 Silence detected — submitting:', combined);
           // Stop recognition — onend will fire
           stoppedManuallyRef.current = false; // we WANT to submit
           if (recognitionRef.current) {
@@ -175,7 +180,7 @@ export function useVoiceInput({
     // ── onerror ────────────────────────────────────────────
     recognition.onerror = (event) => {
       const code = event.error;
-      console.warn('[Voice] ⚠️ Error:', code);
+      warn('[Voice] ⚠️ Error:', code);
 
       // 'no-speech' with continuous:true shouldn't normally fire,
       // but handle it gracefully if it does
@@ -191,7 +196,7 @@ export function useVoiceInput({
 
     // ── onend ──────────────────────────────────────────────
     recognition.onend = () => {
-      console.log('[Voice] 🔴 Recognition ended — manual?',
+      log('[Voice] 🔴 Recognition ended — manual?',
         stoppedManuallyRef.current, '— had speech?', hadSpeechRef.current);
 
       clearSilence();
@@ -210,11 +215,11 @@ export function useVoiceInput({
       const best    = final || interim; // prefer final, fall back to interim
 
       if (best) {
-        console.log('[Voice] 📤 Submitting transcript:', best);
+        log('[Voice] 📤 Submitting transcript:', best);
         onUtteranceEndRef.current?.(best);
       } else {
         // No speech captured — let orchestrator decide (restart or not)
-        console.log('[Voice] 📭 No speech captured — notifying orchestrator');
+        log('[Voice] 📭 No speech captured — notifying orchestrator');
         onRecognitionEndRef.current?.(null);
       }
     };
@@ -223,7 +228,7 @@ export function useVoiceInput({
 
     try {
       recognition.start();
-      console.log('[Voice] 🚀 Recognition.start() called');
+      log('[Voice] 🚀 Recognition.start() called');
     } catch (e) {
       console.error('[Voice] ❌ start() threw:', e.message);
       setError('start-failed');

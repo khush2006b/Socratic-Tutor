@@ -4,7 +4,7 @@
  * Tabs switch between sign-in and sign-up without a page reload.
  */
 
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import useAuthStore from '../store/authStore';
 import styles from './AuthPage.module.css';
 
@@ -40,6 +40,9 @@ export default function AuthPage() {
   const clearError = useAuthStore(s => s.clearError);
   const signIn     = useAuthStore(s => s.signIn);
   const signUp     = useAuthStore(s => s.signUp);
+  const mountedRef = useRef(true);
+
+  useEffect(() => () => { mountedRef.current = false; }, []);
 
   // Reset form when switching tabs
   useEffect(() => {
@@ -72,7 +75,7 @@ export default function AuthPage() {
       }
     }
 
-    setLoading(false);
+    if (mountedRef.current) setLoading(false);
   }, [tab, email, password, name, signIn, signUp, clearError]);
 
   const isSignup = tab === 'signup';

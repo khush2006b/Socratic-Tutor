@@ -20,13 +20,24 @@ const useAuthStore = create((set, get) => ({
 
   /** Called once on app mount — hydrates session from localStorage */
   init: async () => {
-    const { data: { session } } = await supabase.auth.getSession();
-    set({ user: session?.user ?? null, session, isLoading: false });
+    // Prevent duplicate subscriptions (e.g. during HMR or double StrictMode mount)
+    if (get()._authSubscription) {
+      get()._authSubscription.unsubscribe();
+    }
+
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      set({ user: session?.user ?? null, session, isLoading: false });
+    } catch (err) {
+      console.warn('[auth] Failed to get session:', err);
+      set({ isLoading: false });
+    }
 
     // Subscribe to future auth events
-    supabase.auth.onAuthStateChange((_event, session) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
       set({ user: session?.user ?? null, session, authError: null });
     });
+    set({ _authSubscription: subscription });
   },
 
   /** Sign up with email + password */

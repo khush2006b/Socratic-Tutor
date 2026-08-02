@@ -51,10 +51,25 @@ Respond with ONLY valid JSON (no markdown fences):
 
 async def _generate_question_with_ai(profile: dict, solved_ids: list) -> dict:
     """Use Gemini to recommend a daily question based on student profile."""
-    try:
-        from ..services.gemini import get_gemini_model
+    import google.generativeai as genai
+    from ..services.gemini import get_current_api_key
+    import re
 
-        model = get_gemini_model()
+    try:
+        settings = get_settings()
+        genai.configure(api_key=get_current_api_key())
+
+        # Use a CLEAN model — no Socratic system prompt.
+        # The tutoring model's system instruction tells it to never give answers
+        # and always ask questions, which breaks clean JSON generation.
+        model = genai.GenerativeModel(
+            model_name=settings.gemini_model,
+            generation_config=genai.GenerationConfig(
+                temperature=0.7,
+                max_output_tokens=300,
+            ),
+        )
+
         prompt = DAILY_Q_PROMPT.format(
             weak_patterns=profile.get("weak_patterns", []),
             strong_patterns=profile.get("strength_fingerprint", []),
@@ -63,17 +78,26 @@ async def _generate_question_with_ai(profile: dict, solved_ids: list) -> dict:
             solved_ids=solved_ids[:100],
         )
 
-        response = await model.generate_content_async(
-            prompt,
-            generation_config={"temperature": 0.7, "max_output_tokens": 200},
-        )
+        response = await asyncio.to_thread(model.generate_content, prompt)
 
         text = response.text.strip()
         # Strip markdown fences if present
         if text.startswith("```"):
             text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
 
-        return json.loads(text)
+        # Try to extract JSON from the response even if there's extra text
+        json_match = re.search(r'\{[^{}]*\}', text, re.DOTALL)
+        if json_match:
+            text = json_match.group(0)
+
+        result = json.loads(text)
+
+        # Validate required fields
+        if not result.get("id") or not result.get("title"):
+            raise ValueError(f"Missing required fields in AI response: {result}")
+
+        logger.info("AI daily question: #%s %s (%s)", result.get("id"), result.get("title"), result.get("pattern"))
+        return result
 
     except Exception as exc:
         logger.warning("Daily question generation failed: %s", exc)
@@ -85,6 +109,7 @@ async def _generate_question_with_ai(profile: dict, solved_ids: list) -> dict:
             "pattern": "sliding_window",
             "reason": "A great warm-up problem to practice array traversal",
         }
+
 
 
 async def _get_or_create_daily_question(student_id: str, profile: dict) -> dict:
@@ -303,10 +328,12 @@ async def get_dashboard(auth: AuthUser = Depends(get_current_user_full)):
     if db:
         # 1. Student profile
         try:
-            res = db.table("student_profiles") \
-                .select("*") \
-                .eq("student_id", student_id) \
-                .execute()
+            res = await asyncio.to_thread(
+                lambda: db.table("student_profiles")
+                    .select("*")
+                    .eq("student_id", student_id)
+                    .execute()
+            )
             if res.data:
                 row = res.data[0]
                 profile.update({
@@ -328,36 +355,42 @@ async def get_dashboard(auth: AuthUser = Depends(get_current_user_full)):
 
         # 2. Solved problems (for heatmap + streak)
         try:
-            res = db.table("solved_problems") \
-                .select("problem_id, problem_title, pattern, difficulty, solved, hints_used, elapsed_seconds, mastery_level, solved_at") \
-                .eq("student_id", student_id) \
-                .order("solved_at", desc=True) \
-                .execute()
+            res = await asyncio.to_thread(
+                lambda: db.table("solved_problems")
+                    .select("problem_id, problem_title, pattern, difficulty, solved, hints_used, elapsed_seconds, mastery_level, solved_at")
+                    .eq("student_id", student_id)
+                    .order("solved_at", desc=True)
+                    .execute()
+            )
             solved_rows = res.data or []
         except Exception as exc:
             logger.warning("Failed to load solved problems: %s", exc)
 
         # 3. Recent sessions
         try:
-            res = db.table("sessions") \
-                .select("id, problem_id, problem_title, phase, hints_used, elapsed_seconds, started_at, solved_at") \
-                .eq("student_id", student_id) \
-                .order("started_at", desc=True) \
-                .limit(8) \
-                .execute()
+            res = await asyncio.to_thread(
+                lambda: db.table("sessions")
+                    .select("id, problem_id, problem_title, phase, hints_used, elapsed_seconds, started_at, solved_at")
+                    .eq("student_id", student_id)
+                    .order("started_at", desc=True)
+                    .limit(8)
+                    .execute()
+            )
             recent_sessions = res.data or []
         except Exception as exc:
             logger.warning("Failed to load recent sessions: %s", exc)
 
         # 4. Active misconceptions
         try:
-            res = db.table("misconceptions") \
-                .select("description, pattern, detected_at") \
-                .eq("student_id", student_id) \
-                .eq("resolved", False) \
-                .order("detected_at", desc=True) \
-                .limit(5) \
-                .execute()
+            res = await asyncio.to_thread(
+                lambda: db.table("misconceptions")
+                    .select("description, pattern, detected_at")
+                    .eq("student_id", student_id)
+                    .eq("resolved", False)
+                    .order("detected_at", desc=True)
+                    .limit(5)
+                    .execute()
+            )
             misconceptions = res.data or []
         except Exception as exc:
             logger.warning("Failed to load misconceptions: %s", exc)

@@ -15,7 +15,7 @@
  *   - trie:           binary trie insertion (bit-by-bit)
  */
 
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import useSessionStore from '../store/sessionStore';
 import styles from './VisualizationPanel.module.css';
 
@@ -698,7 +698,7 @@ function TrieViz() {
     return steps;
   }
 
-  const trieSteps = useRef(buildTrieSteps()).current;
+  const trieSteps = useMemo(() => buildTrieSteps(), []);
   const maxStep = trieSteps.length - 1;
 
   useEffect(() => {

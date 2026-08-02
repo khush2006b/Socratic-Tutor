@@ -217,10 +217,11 @@ async def tutor_stream(
             if err:
                 yield _sse({"type": "error", "message": err})
 
-            # Log drift warnings (v1: observability only)
+            # Drift is now handled by the graph pipeline — if drift was detected,
+            # the response was regenerated before reaching this point.
             drift = final_output.get("drift_warnings", [])
             if drift:
-                logger.warning("Grounding drift warnings: %s", drift)
+                logger.info("Drift warnings survived correction (kept for observability): %s", drift)
 
         # Send grounding to frontend (first message or whenever available)
         if grounding_json:

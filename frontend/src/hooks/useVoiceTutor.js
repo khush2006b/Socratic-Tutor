@@ -49,6 +49,11 @@ import { useConversationState, VS }       from './useConversationState';
 import useSessionStore                    from '../store/sessionStore';
 import { streamTutorResponse }            from '../api/tutor';
 
+/* Dev-only logger — silenced in production */
+const isDev = import.meta.env.DEV;
+const log  = (...args) => isDev && console.log('[VoiceTutor]', ...args);
+const warn = (...args) => isDev && console.warn('[VoiceTutor]', ...args);
+
 export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
   // ── Refs for cross-callback coordination ───────────────────────
   const abortRef         = useRef(null);
@@ -112,12 +117,12 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
 
       // Safety: if TTS is somehow still playing, don't open the mic
       if (window.speechSynthesis?.speaking) {
-        console.log('[VoiceTutor] ⏳ TTS still playing — waiting...');
+        log('[VoiceTutor] ⏳ TTS still playing — waiting...');
         setTimeout(() => doRestartListening(), 500);
         return;
       }
 
-      console.log('[VoiceTutor] 🎤 Restarting mic (700ms after TTS ended)');
+      log('[VoiceTutor] 🎤 Restarting mic (700ms after TTS ended)');
       conv.transition(VS.LISTENING);
       sttRef.current?.startListening();
     }, 700);
@@ -136,7 +141,7 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
         return;
       }
 
-      console.log('[VoiceTutor] 🤔 Entering WAITING — tutor asked a question');
+      log('[VoiceTutor] 🤔 Entering WAITING — tutor asked a question');
       conv.transition(VS.WAITING);
       // Start the mic — student should be able to respond
       sttRef.current?.startListening();
@@ -170,7 +175,7 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
 
     // Called when [WAIT] tag is hit — tutor asked a question and stopped
     onWaitForStudent: () => {
-      console.log('[VoiceTutor] ⏸️ [WAIT] hit — tutor waiting for student response');
+      log('[VoiceTutor] ⏸️ [WAIT] hit — tutor waiting for student response');
       streamDoneRef.current = true; // treat as stream complete for this exchange
       doEnterWaiting();
     },
@@ -182,20 +187,20 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
   // ── STT ────────────────────────────────────────────────────────
   const stt = useVoiceInput({
     onUtteranceEnd: (transcript) => {
-      console.log('[VoiceTutor] 📥 Got utterance:', transcript);
+      log('[VoiceTutor] 📥 Got utterance:', transcript);
       handleStudentSpeechRef.current?.(transcript);
     },
 
     // This fires when recognition ends with NO speech captured.
     onRecognitionEnd: (reason) => {
-      console.log('[VoiceTutor] 🔄 Recognition ended, reason:', reason);
+      log('[VoiceTutor] 🔄 Recognition ended, reason:', reason);
       if (reason === 'error') {
         conv.transition(VS.ERROR);
         return;
       }
       // No speech captured — auto-restart to keep the phone call alive
       if (voiceActiveRef.current) {
-        console.log('[VoiceTutor] 🔄 Auto-restarting mic in 500ms...');
+        log('[VoiceTutor] 🔄 Auto-restarting mic in 500ms...');
         setTimeout(() => {
           if (voiceActiveRef.current) {
             sttRef.current?.startListening();
@@ -205,7 +210,7 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
     },
 
     onInterimUpdate: null,
-    onError: (err) => console.warn('[VoiceTutor] ⚠️ STT error:', err.message),
+    onError: (err) => warn('[VoiceTutor] ⚠️ STT error:', err.message),
   });
 
   // Keep refs current for cleanup and callbacks
@@ -215,16 +220,16 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
   // ── Core: send student transcript to AI ────────────────────────
   handleStudentSpeechRef.current = (transcript) => {
     if (!transcript.trim()) {
-      console.log('[VoiceTutor] ⏭️ Empty transcript — skipping');
+      log('[VoiceTutor] ⏭️ Empty transcript — skipping');
       return;
     }
     if (phaseRef.current === 'idle' || phaseRef.current === 'complete') {
-      console.log('[VoiceTutor] ⏭️ Phase is', phaseRef.current, '— skipping');
+      log('[VoiceTutor] ⏭️ Phase is', phaseRef.current, '— skipping');
       return;
     }
 
-    console.log('[VoiceTutor] 🚀 Sending to AI:', transcript);
-    console.log('[VoiceTutor]    Phase:', phaseRef.current, 'SessionId:', sessionIdRef.current);
+    log('[VoiceTutor] 🚀 Sending to AI:', transcript);
+    log('[VoiceTutor]    Phase:', phaseRef.current, 'SessionId:', sessionIdRef.current);
 
     // Mark that the student gave voice reasoning
     markVoice?.();
@@ -272,7 +277,7 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
 
           if (firstChunk) {
             firstChunk = false;
-            console.log('[VoiceTutor] 🗣️ First chunk received — transitioning to SPEAKING');
+            log('[VoiceTutor] 🗣️ First chunk received — transitioning to SPEAKING');
             conv.transition(VS.SPEAKING);
           }
         },
@@ -289,7 +294,7 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
 
         // ── Stream complete ─────────────────────────────────
         onDone: (returnedSessionId) => {
-          console.log('[VoiceTutor] ✅ Stream done — TTS speaking?', ttsRef.current?.isSpeaking);
+          log('[VoiceTutor] ✅ Stream done — TTS speaking?', ttsRef.current?.isSpeaking);
           streamDoneRef.current = true;
 
           ttsRef.current?.flushBuffer();
@@ -301,7 +306,7 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
 
           // If TTS already finished (or never started), restart mic now
           if (!ttsRef.current?.isSpeaking && !window.speechSynthesis?.speaking) {
-            console.log('[VoiceTutor] 🎤 TTS not speaking — restarting mic');
+            log('[VoiceTutor] 🎤 TTS not speaking — restarting mic');
             const thinkSecs = pendingThinkTimeRef.current;
             pendingThinkTimeRef.current = 0;
 
@@ -311,7 +316,7 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
               doRestartListening();
             }
           } else {
-            console.log('[VoiceTutor] 🔊 TTS still speaking — will restart mic when done');
+            log('[VoiceTutor] 🔊 TTS still speaking — will restart mic when done');
           }
         },
 
@@ -331,9 +336,9 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
 
   // ── Public: activate voice mode ────────────────────────────────
   const startVoiceMode = useCallback(() => {
-    console.log('[VoiceTutor] 🎙️ startVoiceMode — phase:', phaseRef.current);
+    log('[VoiceTutor] 🎙️ startVoiceMode — phase:', phaseRef.current);
     if (phaseRef.current === 'idle' || phaseRef.current === 'complete') {
-      console.log('[VoiceTutor] ⏭️ Cannot start voice mode in phase:', phaseRef.current);
+      log('[VoiceTutor] ⏭️ Cannot start voice mode in phase:', phaseRef.current);
       return;
     }
     voiceActiveRef.current = true;

@@ -2,7 +2,7 @@
  * NotesPage.jsx
  * Displays AI-generated session notes: mistakes, techniques, insights, patterns.
  */
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect } from 'react';
 import { fetchNotes } from '../api/notes';
 import styles from './NotesPage.module.css';
 
@@ -45,8 +45,8 @@ function NoteCard({ note }) {
       <p className={styles.cardContent}>{note.content}</p>
       {note.tags && note.tags.length > 0 && (
         <div className={styles.tagRow}>
-          {note.tags.map(tag => (
-            <span key={tag} className={styles.tag}>{tag}</span>
+          {note.tags.map((tag, i) => (
+            <span key={`${tag}-${i}`} className={styles.tag}>{tag}</span>
           ))}
         </div>
       )}
@@ -73,20 +73,22 @@ export default function NotesPage() {
   const [activeCategory, setActiveCategory] = useState(null);
   const [search, setSearch]       = useState('');
 
-  const loadNotes = useCallback(async () => {
+  useEffect(() => {
+    let ignore = false;
     setIsLoading(true);
     setError(null);
-    try {
-      const data = await fetchNotes(activeCategory);
-      setNotes(data.notes ?? []);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setIsLoading(false);
-    }
+    fetchNotes(activeCategory)
+      .then((data) => {
+        if (!ignore) setNotes(data.notes ?? []);
+      })
+      .catch((err) => {
+        if (!ignore) setError(err.message);
+      })
+      .finally(() => {
+        if (!ignore) setIsLoading(false);
+      });
+    return () => { ignore = true; };
   }, [activeCategory]);
-
-  useEffect(() => { loadNotes(); }, [loadNotes]);
 
   const filtered = notes.filter(n => {
     if (!search) return true;

@@ -333,32 +333,116 @@ async def parse_tags_node(state: TutorState) -> dict:
     }
 
 
-
 # ── Node 4: check_grounding_drift ─────────────────────────────────
 
 async def check_grounding_drift(state: TutorState) -> dict:
     """
     Compare the tutor's response against the grounded problem facts.
-    Logs any contradictions for observability. In v1 this is advisory only —
-    future versions can use drift_warnings to trigger regeneration.
+    If contradictions are found AND we haven't retried yet, returns
+    drift_warnings so the graph can branch to regenerate_corrected.
     """
     full_response = state.get("full_response", "")
     grounding = state.get("grounding_json") or {}
+    retry_count = state.get("drift_retry_count", 0)
 
-    if not grounding or not full_response:
+    # Skip drift check if: no grounding, no response, or already retried once
+    if not grounding or not full_response or retry_count >= 1:
+        if retry_count >= 1:
+            logger.info("Drift check skipped — already regenerated once this turn")
         return {"drift_warnings": []}
 
     try:
         warnings = await check_drift(full_response, grounding)
         if warnings:
             logger.warning(
-                "GROUNDING DRIFT in session %s: %s",
-                state.get("session_id", "?"), warnings,
+                "GROUNDING DRIFT in session %s — %d contradiction(s): %s",
+                state.get("session_id", "?"), len(warnings), warnings,
             )
         return {"drift_warnings": warnings}
     except Exception as exc:
-        logger.debug("Drift check skipped: %s", exc)
+        logger.debug("Drift check failed (non-critical): %s", exc)
         return {"drift_warnings": []}
+
+
+def should_regenerate(state: TutorState) -> str:
+    """
+    Routing function: after drift check, decide whether to regenerate
+    or proceed to persist. Only regenerates once per turn.
+    """
+    warnings = state.get("drift_warnings", [])
+    retry_count = state.get("drift_retry_count", 0)
+
+    if warnings and retry_count < 1:
+        logger.info("Drift detected — routing to regenerate_corrected")
+        return "regenerate_corrected"
+    return "persist_data"
+
+
+# ── Node 4b: regenerate_corrected ─────────────────────────────────
+
+async def regenerate_corrected(state: TutorState) -> dict:
+    """
+    Re-generate the tutor response with explicit correction instructions.
+    Injects the drift warnings as a system-level correction prompt so
+    the model avoids the same contradictions.
+    """
+    lc_messages = state.get("lc_messages", [])
+    drift_warnings = state.get("drift_warnings", [])
+    old_response = state.get("full_response", "")
+
+    # Build a correction prompt
+    corrections = "\n".join(f"  - {w}" for w in drift_warnings)
+    correction_msg = (
+        f"\n\n⚠️ CRITICAL CORRECTION — Your previous response contained factual errors "
+        f"that contradict the authoritative problem grounding:\n{corrections}\n\n"
+        f"You MUST regenerate your response, fixing ALL the contradictions listed above. "
+        f"Do NOT repeat the same errors. Refer to the GROUNDING block in the system prompt "
+        f"as the single source of truth for problem facts.\n\n"
+        f"Your previous (incorrect) response was:\n\"{old_response[:500]}\"\n\n"
+        f"Now generate a corrected response that is factually consistent with the grounding."
+    )
+
+    # Append correction as a system message after the existing messages
+    corrected_messages = list(lc_messages) + [SystemMessage(content=correction_msg)]
+
+    logger.info(
+        "Regenerating response — correcting %d drift issue(s)", len(drift_warnings)
+    )
+
+    for use_fallback in (False, True):
+        llm = get_llm(use_fallback=use_fallback)
+        model_label = "gemini-1.5-flash (fallback)" if use_fallback else "primary"
+        try:
+            response = await llm.ainvoke(corrected_messages)
+            response_text = response.content.strip() if response.content else ""
+            if not response_text:
+                response_text = old_response  # keep old if regeneration produced nothing
+
+            logger.info(
+                "✅ Drift-corrected response generated via %s (%d chars)",
+                model_label, len(response_text),
+            )
+            return {
+                "full_response": response_text,
+                "drift_retry_count": state.get("drift_retry_count", 0) + 1,
+                "drift_warnings": [],  # clear warnings after correction
+                "error": None,
+            }
+        except Exception as exc:
+            err_str = str(exc)
+            is_rate_limit = "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "quota" in err_str.lower()
+            if is_rate_limit and not use_fallback:
+                logger.warning("Drift-correction rate-limited on primary — trying fallback")
+                continue
+            logger.warning("Drift-correction failed (%s): %s — keeping original response", model_label, exc)
+            return {
+                "drift_retry_count": state.get("drift_retry_count", 0) + 1,
+                "error": None,
+            }
+
+    # All models exhausted — keep the original response
+    logger.warning("Drift-correction exhausted all models — keeping original response")
+    return {"drift_retry_count": state.get("drift_retry_count", 0) + 1}
 
 
 # ── Node 5: persist_data ──────────────────────────────────────────
