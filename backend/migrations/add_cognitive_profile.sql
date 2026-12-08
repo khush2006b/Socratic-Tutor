@@ -25,8 +25,8 @@ CREATE TABLE IF NOT EXISTS solved_problems (
 CREATE INDEX IF NOT EXISTS idx_solved_problems_student ON solved_problems(student_id);
 CREATE INDEX IF NOT EXISTS idx_solved_problems_pattern ON solved_problems(pattern);
 
--- Disable RLS for now (same as other tables)
-ALTER TABLE solved_problems DISABLE ROW LEVEL SECURITY;
+-- Backend-only access (see 004_enable_rls.sql)
+ALTER TABLE solved_problems ENABLE ROW LEVEL SECURITY;
 
 -- ── Expand student_profiles ──────────────────────────────────────
 ALTER TABLE student_profiles

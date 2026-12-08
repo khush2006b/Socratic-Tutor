@@ -131,6 +131,7 @@ function useVerticalSplit() {
 export default function App() {
   const openReflection  = useSessionStore((s) => s.openReflection);
   const phase           = useSessionStore((s) => s.phase);
+  const sessionKey      = useSessionStore((s) => s.sessionStartTime);
 
   const initAuth  = useAuthStore(s => s.init);
   const isLoading = useAuthStore(s => s.isLoading);
@@ -254,14 +255,14 @@ export default function App() {
                   className={styles.editorSection}
                   style={{ height: `${100 - vSplit.splitPct}%` }}
                 >
-                  <EditorPanel />
+                  <EditorPanel key={sessionKey} />
                 </div>
               )}
 
               {/* Collapsed: show only editor */}
               {isProblemCollapsed && (
                 <div className={styles.editorSection} style={{ height: '100%' }}>
-                  <EditorPanel />
+                  <EditorPanel key={sessionKey} />
                 </div>
               )}
             </div>
