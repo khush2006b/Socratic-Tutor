@@ -9,7 +9,7 @@ from typing import TypedDict, Optional
 class TutorState(TypedDict):
     # ── Input from the frontend / router ──────────────────────────
     student_id: str
-    session_id: Optional[str]       # None on first message → created in ensure_session
+    session_id: Optional[str]       # None when no problem is loaded
     problem: Optional[dict]         # serialised Problem model
     code: str
     language: str
@@ -17,6 +17,7 @@ class TutorState(TypedDict):
     hint_level_index: int
     signals: dict                   # { struggleIntensity, hintsRequested, ... }
     voice_mode: bool                # True when student is in voice conversation mode
+    last_run: Optional[dict]        # most recent code run / example tests
 
     # ── Built during graph execution ───────────────────────────────
     student_context: str              # cross-session cognitive profile context

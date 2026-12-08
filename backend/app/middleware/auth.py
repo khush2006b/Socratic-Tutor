@@ -156,13 +156,9 @@ async def get_current_user_full(
     FastAPI dependency — returns full AuthUser from JWT.
 
     Supports both legacy HS256 (JWT secret) and new ES256 (JWKS) Supabase tokens.
-    Falls back to dev mode when SUPABASE_JWT_SECRET is unset/placeholder.
+    Anonymous dev mode only applies when Supabase is not configured at all.
     """
     settings = get_settings()
-    jwt_configured = (
-        settings.supabase_jwt_secret
-        and settings.supabase_jwt_secret != "your-jwt-secret-here"
-    )
 
     # ── Auth mode: we have a token → verify it ────────────────────
     if credentials:
@@ -176,7 +172,9 @@ async def get_current_user_full(
                 )
             logger.debug("Auth OK — user=%s alg=%s", user.id[:8], _get_token_alg(credentials.credentials))
             return user
-        except (JWTError, Exception) as exc:
+        except HTTPException:
+            raise
+        except Exception as exc:
             logger.warning(
                 "401: JWT verification FAILED (%s) — %s",
                 _get_token_alg(credentials.credentials),
@@ -184,12 +182,12 @@ async def get_current_user_full(
             )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=f"Token verification failed: {exc}",
+                detail="Token verification failed — please sign in again",
                 headers={"WWW-Authenticate": "Bearer"},
             )
 
     # ── No token provided ─────────────────────────────────────────
-    if jwt_configured:
+    if settings.auth_required:
         # Auth is required — reject the request
         logger.warning("401: No Bearer token for %s %s", request.method, request.url.path)
         raise HTTPException(

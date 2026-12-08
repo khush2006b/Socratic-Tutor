@@ -13,7 +13,7 @@ import logging
 
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 
-from ..config import get_settings
+from ..services import llm
 from ..services.socratic_prompt import SYSTEM_PROMPT, build_context_prompt
 from ..services.tag_parser import parse_tags, ParsedTags, strip_voice_tags
 from ..services.session_manager import (
@@ -26,55 +26,6 @@ from ..services.grounding import check_drift, build_student_grounding
 from .state import TutorState, HintState
 
 logger = logging.getLogger(__name__)
-
-
-# ── LLM singletons ────────────────────────────────────────────────
-
-_primary_llm = None
-_fallback_llm = None
-
-
-def get_llm(use_fallback: bool = False):
-    """
-    Return a ChatGoogleGenerativeAI instance.
-    Primary  : gemini-2.5-flash (from config / .env)
-    Fallback : gemini-1.5-flash (higher free-tier quota — 1500 req/day)
-
-    max_retries=0 disables LangChain's built-in tenacity retry loop so
-    our own fallback logic fires immediately on a 429, instead of waiting
-    8–16 seconds per retry before we see the error.
-    """
-    global _primary_llm, _fallback_llm
-
-    from langchain_google_genai import ChatGoogleGenerativeAI
-    from ..services.gemini import get_current_api_key
-    settings = get_settings()
-    current_key = get_current_api_key()
-
-    if use_fallback:
-        # Always rebuild with current rotated key
-        _fallback_llm = ChatGoogleGenerativeAI(
-            model="gemini-2.5-flash",
-            google_api_key=current_key,
-            temperature=0.7,
-            top_p=0.9,
-            max_output_tokens=1536,
-            streaming=True,
-            max_retries=0,
-        )
-        return _fallback_llm
-
-    # Always rebuild with current rotated key
-    _primary_llm = ChatGoogleGenerativeAI(
-        model=settings.gemini_model,
-        google_api_key=current_key,
-        temperature=0.7,
-        top_p=0.9,
-        max_output_tokens=2048,
-        streaming=True,
-        max_retries=0,
-    )
-    return _primary_llm
 
 
 # ── Loop detection ────────────────────────────────────────────────
@@ -223,6 +174,7 @@ async def build_context(state: TutorState) -> dict:
         student_context=student_ctx,
         grounding_json=grounding if grounding else None,
         student_grounding=student_gnd if student_gnd else None,
+        last_run=state.get("last_run"),
     )
 
     # Detect if tutor is looping (same question 3+ times)
@@ -250,47 +202,28 @@ async def build_context(state: TutorState) -> dict:
 
 # ── Node 2: generate_response ─────────────────────────────────────
 
+_EMPTY_REPLY = (
+    "Let me think about that differently. [PAUSE:1] "
+    "Can you walk me through your reasoning step by step? [WAIT]"
+)
+_BUSY_MESSAGE = "The tutor is at its rate limit right now. Please wait a minute and try again."
+
+
 async def generate_response(state: TutorState) -> dict:
-    """
-    Call Gemini via ChatGoogleGenerativeAI.
-    On 429 rate-limit, automatically falls back to gemini-1.5-flash
-    (1500 req/day free tier) without failing the request.
-    """
-    lc_messages = state.get("lc_messages", [])
+    """Generate the tutor reply. Key rotation and model fallback live in services/llm."""
+    try:
+        text = await llm.invoke(state.get("lc_messages", []), max_tokens=8192, streaming=True)
+    except llm.LLMUnavailableError as exc:
+        logger.error("Tutor generation unavailable: %s", exc)
+        return {"full_response": "", "error": _BUSY_MESSAGE}
+    except Exception as exc:
+        logger.exception("Tutor generation failed: %s", exc)
+        return {"full_response": "", "error": "The tutor could not generate a reply. Please try again."}
 
-    for use_fallback in (False, True):
-        llm = get_llm(use_fallback=use_fallback)
-        model_label = "gemini-1.5-flash (fallback)" if use_fallback else "primary"
-        try:
-            response = await llm.ainvoke(lc_messages)
-            if use_fallback:
-                logger.info("Used fallback model successfully")
-
-            # Guard against empty / truncated responses
-            response_text = response.content.strip() if response.content else ""
-            if not response_text:
-                logger.warning("Empty response from %s — using fallback message", model_label)
-                response_text = (
-                    "Let me think about that differently. [PAUSE:1] "
-                    "Can you walk me through your reasoning step by step? [WAIT]"
-                )
-
-            return {"full_response": response_text, "error": None}
-        except Exception as exc:
-            err_str = str(exc)
-            is_rate_limit = "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "quota" in err_str.lower()
-            if is_rate_limit and not use_fallback:
-                logger.warning("Primary model rate-limited — switching to gemini-1.5-flash fallback")
-                continue   # retry with fallback
-            logger.exception("Gemini call failed (%s): %s", model_label, exc)
-            friendly = (
-                "Rate limit reached for both models. Please wait a minute and try again."
-                if is_rate_limit
-                else err_str
-            )
-            return {"full_response": "", "error": friendly}
-
-    return {"full_response": "", "error": "All models exhausted"}
+    if not text:
+        logger.warning("Empty response from model — using fallback message")
+        text = _EMPTY_REPLY
+    return {"full_response": text, "error": None}
 
 
 
@@ -402,47 +335,24 @@ async def regenerate_corrected(state: TutorState) -> dict:
         f"Now generate a corrected response that is factually consistent with the grounding."
     )
 
-    # Append correction as a system message after the existing messages
-    corrected_messages = list(lc_messages) + [SystemMessage(content=correction_msg)]
+    # Gemini 3 rejects requests ending in a model turn, so this goes in as a user turn.
+    corrected_messages = list(lc_messages) + [HumanMessage(content=correction_msg)]
+    retry_count = state.get("drift_retry_count", 0) + 1
 
-    logger.info(
-        "Regenerating response — correcting %d drift issue(s)", len(drift_warnings)
-    )
+    logger.info("Regenerating response — correcting %d drift issue(s)", len(drift_warnings))
 
-    for use_fallback in (False, True):
-        llm = get_llm(use_fallback=use_fallback)
-        model_label = "gemini-1.5-flash (fallback)" if use_fallback else "primary"
-        try:
-            response = await llm.ainvoke(corrected_messages)
-            response_text = response.content.strip() if response.content else ""
-            if not response_text:
-                response_text = old_response  # keep old if regeneration produced nothing
+    try:
+        text = await llm.invoke(corrected_messages, max_tokens=8192, streaming=True)
+    except Exception as exc:
+        logger.warning("Drift correction failed: %s — keeping original response", exc)
+        return {"drift_retry_count": retry_count, "error": None}
 
-            logger.info(
-                "✅ Drift-corrected response generated via %s (%d chars)",
-                model_label, len(response_text),
-            )
-            return {
-                "full_response": response_text,
-                "drift_retry_count": state.get("drift_retry_count", 0) + 1,
-                "drift_warnings": [],  # clear warnings after correction
-                "error": None,
-            }
-        except Exception as exc:
-            err_str = str(exc)
-            is_rate_limit = "429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "quota" in err_str.lower()
-            if is_rate_limit and not use_fallback:
-                logger.warning("Drift-correction rate-limited on primary — trying fallback")
-                continue
-            logger.warning("Drift-correction failed (%s): %s — keeping original response", model_label, exc)
-            return {
-                "drift_retry_count": state.get("drift_retry_count", 0) + 1,
-                "error": None,
-            }
-
-    # All models exhausted — keep the original response
-    logger.warning("Drift-correction exhausted all models — keeping original response")
-    return {"drift_retry_count": state.get("drift_retry_count", 0) + 1}
+    return {
+        "full_response": text or old_response,
+        "drift_retry_count": retry_count,
+        "drift_warnings": [],
+        "error": None,
+    }
 
 
 # ── Node 5: persist_data ──────────────────────────────────────────
@@ -462,7 +372,7 @@ async def persist_data(state: TutorState) -> dict:
 
     try:
         # Strip voice dialogue tags before saving — keeps text chat clean
-        db_text = strip_voice_tags(full_response) if state.get("voice_mode") else full_response
+        db_text = strip_voice_tags(tags_data.get("clean_text") or full_response)
         await save_message(session_id, "tutor", db_text)
     except Exception as exc:
         logger.warning("Failed to save tutor message: %s", exc)
@@ -529,7 +439,7 @@ async def build_hint_prompt(state: HintState) -> dict:
 
     code_section = ""
     if code:
-        code_section = f"\nStudent's current code:\n```\n{code[:600]}\n```"
+        code_section = f"\nStudent's current code:\n```\n{code[:4000]}\n```"
 
     prompt = (
         f"You are a Socratic DSA tutor. The student is working on **{problem_title}** "
@@ -547,18 +457,5 @@ async def build_hint_prompt(state: HintState) -> dict:
 
 
 async def generate_hint_response(state: HintState) -> dict:
-    """Call Gemini to generate the hint. Falls back to gemini-1.5-flash on 429."""
-    for use_fallback in (False, True):
-        llm = get_llm(use_fallback=use_fallback)
-        try:
-            response = await llm.ainvoke([HumanMessage(content=state["prompt"])])
-            return {"hint_content": response.content.strip()}
-        except Exception as exc:
-            err_str = str(exc)
-            is_rate_limit = "429" in err_str or "RESOURCE_EXHAUSTED" in err_str
-            if is_rate_limit and not use_fallback:
-                logger.warning("Hint: primary rate-limited, trying fallback")
-                continue
-            logger.exception("Hint generation failed: %s", exc)
-            raise
-    raise RuntimeError("All models exhausted for hint generation")
+    """Call Gemini to generate the hint."""
+    return {"hint_content": await llm.generate_text(state["prompt"])}
