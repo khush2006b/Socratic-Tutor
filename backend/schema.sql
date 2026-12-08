@@ -23,6 +23,8 @@ create table if not exists sessions (
   code_edits       integer default 0,
   elapsed_seconds  integer default 0,
   calibration_state jsonb default '{}',
+  grounding_json   jsonb,
+  student_grounding jsonb default '{}',
   started_at       timestamptz default now(),
   ended_at         timestamptz,
   solved_at        timestamptz
@@ -207,13 +209,15 @@ create index if not exists idx_daily_rec_student_status
   on daily_recommendations(student_id, status);
 
 
--- ── Row Level Security (enable when using Supabase Auth in Stage 3) ──
--- For Stage 2 (anonymous student_id), disable RLS and rely on API-level checks.
--- Uncomment these when adding auth in Stage 3:
+-- ── Row Level Security ───────────────────────────────────────────
+-- Enabled with no policies: only the backend's service_role key has access.
 
--- alter table sessions      enable row level security;
--- alter table messages      enable row level security;
--- alter table reflections   enable row level security;
--- alter table misconceptions enable row level security;
--- alter table mastery_events enable row level security;
--- alter table student_profiles enable row level security;
+alter table sessions              enable row level security;
+alter table messages              enable row level security;
+alter table reflections           enable row level security;
+alter table misconceptions        enable row level security;
+alter table mastery_events        enable row level security;
+alter table solved_problems       enable row level security;
+alter table student_profiles      enable row level security;
+alter table notes                 enable row level security;
+alter table daily_recommendations enable row level security;

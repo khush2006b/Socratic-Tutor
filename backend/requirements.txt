@@ -1,15 +1,15 @@
 fastapi==0.115.5
 uvicorn[standard]==0.32.1
 python-dotenv==1.0.1
-pydantic==2.10.3
-pydantic-settings==2.6.1
+pydantic>=2.10,<3
+pydantic-settings>=2.6,<3
 
 # LangGraph + LangChain (AI pipeline)
-langgraph>=0.2.0
-langchain>=0.3.0
-langchain-core>=0.3.0
-langchain-google-genai>=2.0.0
+langgraph>=1.0,<2
+langchain-core>=1.0,<2
+langchain-google-genai>=4.2,<5
 
-# Database
-supabase==2.10.0
-httpx==0.27.2
+# Auth + database
+python-jose[cryptography]>=3.4,<4
+supabase>=2.15,<3
+httpx>=0.28.1,<0.29
