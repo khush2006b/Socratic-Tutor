@@ -130,6 +130,10 @@ Additional behaviours:
 - **Activity heatmap & streaks** — GitHub-style contribution heatmap + current/max streak tracking
 - **Spaced repetition alerts** — flags patterns not seen in 7+ days
 
+### 🔁 Spaced Review
+
+The dashboard lists past problems that are due to be solved again. Unsolved or heavily hinted problems return the next day; each clean recall pushes the next review further out (1 → 3 → 7 → 21 → 60 days).
+
 ### 🎨 Interactive Visualizations
 
 Animated canvas-based visualizations (845 lines) triggered automatically by the tutor or from problem grounding:
@@ -149,7 +153,27 @@ Triggered by `[TRIGGER_VISUALIZATION: type]` tags in Gemini responses or auto-tr
 ### 💻 Code Execution
 
 - **Monaco code editor** with syntax highlighting and auto-detection
-- **Local sandboxed execution** for Python, JavaScript, C++, and Java
+- **Local execution** for Python, JavaScript, C++, and Java
+- **Example tests** (Python, JavaScript) — runs your solution against the problem's examples and shows pass/fail per case
+- **Execution-aware tutor** — the latest test or run result is part of the tutor's context, so it can ask you to trace the exact failing input
+
+#### Isolation
+
+| `EXECUTION_BACKEND` | What happens | Use it for |
+|---|---|---|
+| `docker` | A throwaway container per run: no network, read-only filesystem, no capabilities, 512 MB / 1 CPU / 128 processes, only its scratch folder mounted | Anyone else's code |
+| `local` (default) | A plain subprocess as the server's user — **not a sandbox** | Your own code on your own machine |
+
+With `local`, execution is off when `APP_ENV=production` unless you set `ENABLE_CODE_EXECUTION=true`. With `docker`, pull the images once on the server:
+
+```bash
+docker pull python:3.12-slim
+docker pull node:22-slim
+docker pull gcc:14
+docker pull eclipse-temurin:21-jdk
+```
+
+If Docker is unavailable, execution returns an error; it never falls back to `local`. Access to the Docker daemon is equivalent to root on that host, so run the backend on a machine dedicated to this app.
 - **Custom input/output panel** for testing with any input
 - **Compile-then-run flow** for compiled languages (C++, Java)
 
@@ -186,7 +210,7 @@ Supports up to **3 Gemini API keys** that rotate automatically on rate-limit (HT
 Key 1 hits limit → ⚠️ auto-rotates → Key 2 → Key 3 → Key 1...
 ```
 
-Thread-safe rotation across all services (tutor streaming, grounding, hints, daily questions, note generation).
+Every model call goes through `services/llm.py`. If a model is overloaded, retired or timing out, it falls back to `GEMINI_FALLBACK_MODEL` and skips the failing model for two minutes.
 
 ---
 
@@ -200,7 +224,7 @@ Thread-safe rotation across all services (tutor streaming, grounding, hints, dai
 | Database | Supabase (PostgreSQL), Row Level Security (prepared) |
 | Auth | Supabase Auth (email/password), JWT verification (HS256 + ES256/JWKS) |
 | Speech | Web Speech API (STT), SpeechSynthesis API (TTS) |
-| Execution | Local subprocess sandboxing (Python, JS, C++, Java) |
+| Execution | Docker containers, or a local subprocess for development |
 
 ---
 
@@ -226,7 +250,10 @@ Run the schema and migrations in your Supabase SQL Editor:
 -- backend/migrations/002_audit_fixes.sql
 -- backend/migrations/003_problem_grounding.sql
 -- backend/migrations/003_daily_recommendations.sql
+-- backend/migrations/004_enable_rls.sql
 ```
+
+> **Existing deployments: run `004_enable_rls.sql`.** Without Row Level Security, anyone with the public anon key can read and change every student's data. The backend needs the `service_role` key.
 
 ### 2. Backend
 
@@ -299,7 +326,10 @@ Open [http://localhost:5173](http://localhost:5173) in your browser.
 │   │   │   ├── notes.py                   # Study notes endpoint
 │   │   │   └── dashboard.py               # Dashboard API + AI daily questions
 │   │   └── services/
-│   │       ├── gemini.py                  # Gemini client + API key rotation
+│   │       ├── llm.py                     # All Gemini calls: key rotation + model fallback
+│   │       ├── code_runner.py             # Subprocess execution with limits
+│   │       ├── test_runner.py             # Runs solutions against problem examples
+│   │       ├── ratelimit.py               # Per-user request limits
 │   │       ├── database.py                # Supabase client singleton
 │   │       ├── grounding.py               # Problem Grounding Engine + drift check
 │   │       ├── socratic_prompt.py         # System prompt (634 lines) + context builder
@@ -318,7 +348,8 @@ Open [http://localhost:5173](http://localhost:5173) in your browser.
 │   │   ├── add_cognitive_profile.sql
 │   │   ├── 002_audit_fixes.sql
 │   │   ├── 003_problem_grounding.sql
-│   │   └── 003_daily_recommendations.sql
+│   │   ├── 003_daily_recommendations.sql
+│   │   └── 004_enable_rls.sql
 │   └── requirements.txt                   # Python dependencies
 │
 └── frontend/
@@ -428,6 +459,7 @@ Student sends message
 | POST | `/api/hints` | Generate next hint in the 4-level ladder |
 | POST | `/api/problems/parse` | Parse problem from number/URL/title/text/image |
 | POST | `/api/execute` | Execute student code (Python/JS/C++/Java) |
+| POST | `/api/execute/tests` | Run a solution against the problem's examples (Python/JS) |
 | POST | `/api/sessions/{id}/reflect` | Save reflection + trigger AI evaluation |
 | GET | `/api/sessions/student/me` | List authenticated student's sessions |
 | GET | `/api/notes/me` | Get AI-generated study notes |
@@ -441,7 +473,9 @@ The `/api/tutor/stream` endpoint sends these Server-Sent Events:
 
 | Event Type | Payload | Description |
 |------------|---------|-------------|
-| `chunk` | `{ content }` | Streamed text token from Gemini |
+| `chunk` | `{ content }` | Streamed text, with internal tags removed |
+| `reset` | `{}` | Discard streamed text (the reply is being regenerated) |
+| `final` | `{ content }` | Complete reply; replaces the streamed text |
 | `tags` | `{ misconceptions, mastery, vizTriggers, waitSeconds, problemSolved }` | Structured tags extracted from response |
 | `grounding` | `{ grounding }` | Problem grounding JSON (first message or on load) |
 | `error` | `{ message }` | Error message |
@@ -458,7 +492,10 @@ The `/api/tutor/stream` endpoint sends these Server-Sent Events:
 | `GEMINI_API_KEY_1` | ✅ | Primary Gemini API key |
 | `GEMINI_API_KEY_2` | ❌ | Second key for rotation |
 | `GEMINI_API_KEY_3` | ❌ | Third key for rotation |
-| `GEMINI_MODEL` | ❌ | Model name (default: `gemini-2.5-flash`) |
+| `GEMINI_MODEL` | ❌ | Primary model (default: `gemini-3.8-flash`) |
+| `GEMINI_FALLBACK_MODEL` | ❌ | Fallback model (default: `gemini-3.5-flash-lite`) |
+| `EXECUTION_BACKEND` | ❌ | `local` (default) or `docker` |
+| `ENABLE_CODE_EXECUTION` | ❌ | Defaults to on in development, off in production |
 | `SUPABASE_URL` | ❌ | Supabase project URL |
 | `SUPABASE_KEY` | ❌ | Supabase service role key |
 | `SUPABASE_JWT_SECRET` | ❌ | JWT secret for token verification |
@@ -466,7 +503,20 @@ The `/api/tutor/stream` endpoint sends these Server-Sent Events:
 | `APP_ENV` | ❌ | Environment (default: `development`) |
 | `LOG_LEVEL` | ❌ | Logging level (default: `INFO`) |
 
-> **Note:** The app works without Supabase — it falls back to in-memory storage (data is lost on restart).
+> **Note:** The app works without Supabase — it falls back to in-memory storage (data is lost on restart). Anonymous access is allowed only in that local setup; configuring Supabase or `APP_ENV=production` requires sign-in.
+
+---
+
+## Tests
+
+```bash
+cd backend
+pip install -r requirements-dev.txt
+python -m pytest tests
+
+cd ../frontend
+npm run build
+```
 
 ---
 
