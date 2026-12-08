@@ -31,6 +31,7 @@ query questionData($titleSlug: String!) {
     difficulty
     topicTags { name }
     exampleTestcases
+    codeSnippets { langSlug code }
     hints
     isPaidOnly
   }
@@ -172,8 +173,28 @@ def _build_problem(q: dict) -> Problem:
         constraints=constraints,
         timeComplexity="",
         spaceComplexity="",
-        starterCode=_STARTER_CODE.get(lc_id, {}),
+        starterCode=_starter_code(q.get("codeSnippets")) or _STARTER_CODE.get(lc_id, {}),
     )
+
+
+_SNIPPET_LANGUAGES = {"python3": "python", "javascript": "javascript", "java": "java", "cpp": "cpp"}
+
+
+def _starter_code(snippets: list[dict] | None) -> dict[str, str]:
+    """Map LeetCode's code snippets onto the editor's languages."""
+    starters = {}
+    for snippet in snippets or []:
+        language = _SNIPPET_LANGUAGES.get(snippet.get("langSlug"))
+        code = (snippet.get("code") or "").replace("\r\n", "\n")
+        if not language or not code:
+            continue
+        if language == "python":
+            # LeetCode assumes these are imported; plain Run needs them
+            needed = [n for n in ("List", "Optional") if f"{n}[" in code]
+            if needed:
+                code = f"from typing import {', '.join(needed)}\n\n{code}"
+        starters[language] = code
+    return starters
 
 
 # ── HTML → Markdown ───────────────────────────────────────────────

@@ -11,11 +11,10 @@ references this grounded representation.
 import json
 import re
 import logging
-import asyncio
 from typing import Optional
 
 from ..models.problem import Problem
-from ..config import get_settings
+from . import llm
 
 logger = logging.getLogger(__name__)
 
@@ -98,26 +97,13 @@ async def extract_grounding(problem: Problem) -> dict:
     Uses Gemini as an information extraction model (NOT a tutor).
     Returns the grounding JSON dict.
     """
-    import google.generativeai as genai
-
-    settings = get_settings()
-    from .gemini import get_current_api_key
-    genai.configure(api_key=get_current_api_key())
-    model = genai.GenerativeModel(
-        model_name=settings.gemini_model,
-        generation_config=genai.GenerationConfig(
-            temperature=0,       # deterministic extraction
-            max_output_tokens=2048,
-        ),
-    )
-
     # Build problem text for extraction
     problem_text = _build_problem_text(problem)
     prompt = GROUNDING_EXTRACTION_PROMPT + "\n\n" + problem_text
 
     try:
-        response = await asyncio.to_thread(model.generate_content, prompt)
-        grounding = _parse_json_response(response.text)
+        raw = await llm.generate_text(prompt, json_mode=True)
+        grounding = _parse_json_response(raw)
 
         # Validate required fields exist
         grounding = _validate_grounding(grounding, problem)
@@ -142,24 +128,10 @@ async def check_drift(tutor_response: str, grounding: dict) -> list[str]:
     Check if a tutor response contradicts the grounded problem facts.
     Returns a list of conflict descriptions (empty = no drift).
 
-    This is a lightweight post-generation check. In v1 it only logs;
-    future versions can use this to trigger regeneration.
+    The graph regenerates the response once when this returns conflicts.
     """
     if not grounding or not tutor_response:
         return []
-
-    import google.generativeai as genai
-
-    settings = get_settings()
-    from .gemini import get_current_api_key
-    genai.configure(api_key=get_current_api_key())
-    model = genai.GenerativeModel(
-        model_name="gemini-1.5-flash",   # use cheaper model for checking
-        generation_config=genai.GenerationConfig(
-            temperature=0,
-            max_output_tokens=512,
-        ),
-    )
 
     # Only include the most relevant grounding fields for drift check
     compact_grounding = {
@@ -175,15 +147,15 @@ async def check_drift(tutor_response: str, grounding: dict) -> list[str]:
     )
 
     try:
-        response = await asyncio.to_thread(model.generate_content, prompt)
-        conflicts = _parse_json_response(response.text)
+        raw = await llm.generate_text(prompt, json_mode=True)
+        conflicts = _parse_json_response(raw)
         if isinstance(conflicts, list):
             if conflicts:
                 logger.warning("Grounding drift detected: %s", conflicts)
             return conflicts
         return []
     except Exception as exc:
-        logger.debug("Drift check failed (non-critical): %s", exc)
+        logger.warning("Drift check failed (non-critical): %s", exc)
         return []
 
 

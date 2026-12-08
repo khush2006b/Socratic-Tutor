@@ -18,7 +18,7 @@ from string import Template as _Template
 from typing import Optional
 
 from ..services.database import get_db
-from ..services.gemini   import get_gemini_model
+from ..services          import llm
 
 logger = logging.getLogger(__name__)
 
@@ -269,12 +269,6 @@ async def generate_session_notes(
         logger.info("Note generation skipped — no messages for session %s", session_id)
         return []
 
-    try:
-        model = get_gemini_model()
-    except Exception as exc:
-        logger.warning("Note generation skipped — Gemini unavailable: %s", exc)
-        return []
-
     reflection = reflection or {}
     difficulty = problem.get("difficulty", "Medium") if problem else "Medium"
     patterns   = ", ".join(problem.get("patterns", [])) if problem else "unknown"
@@ -296,18 +290,9 @@ async def generate_session_notes(
     )
 
     try:
-        # Use asyncio.to_thread so we don't block the event loop
-        response = await asyncio.to_thread(
-            lambda: model.generate_content(
-                _SYSTEM + "\n\n" + prompt,
-                generation_config={
-                    "temperature": 0.3,
-                    "response_mime_type": "application/json",
-                    "max_output_tokens": 2048,  # prevents truncated JSON
-                },
-            )
+        raw_json = await llm.generate_text(
+            _SYSTEM + "\n\n" + prompt, max_tokens=8192, json_mode=True,
         )
-        raw_json = response.text.strip()
         logger.debug("Note gen raw response (first 300 chars): %s", raw_json[:300])
 
         data  = _robust_json_parse(raw_json)
