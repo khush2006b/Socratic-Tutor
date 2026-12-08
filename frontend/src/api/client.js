@@ -26,8 +26,8 @@ export function getAuthHeaders() {
  */
 export async function apiFetch(path, options = {}) {
   const res = await fetch(`${API_BASE_URL}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...getAuthHeaders(), ...options.headers },
     ...options,
+    headers: { 'Content-Type': 'application/json', ...getAuthHeaders(), ...options.headers },
   });
 
   if (!res.ok) {
