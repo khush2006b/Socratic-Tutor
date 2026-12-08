@@ -1,13 +1,13 @@
 /**
  * EditorPanel.jsx
- * Monaco code editor with language selector, real code execution, stdin input, output console.
- * Fires debounced snapshot every 2s to record code diff signals.
+ * Monaco code editor with language selector, code execution, example tests,
+ * stdin input and output console. Drafts live in the session store.
  */
 
-import { useState, useRef, useCallback, useEffect } from 'react';
+import { useState, useCallback } from 'react';
 import Editor from '@monaco-editor/react';
 import useSessionStore from '../store/sessionStore';
-import { API_BASE_URL } from '../api/client.js';
+import { runCode, runExampleTests } from '../api/tutor';
 import styles from './EditorPanel.module.css';
 
 /* ── Constants ────────────────────────────────────────────────── */
@@ -18,6 +18,9 @@ const LANGUAGES = [
   { value: 'java',       label: 'Java' },
   { value: 'cpp',        label: 'C++' },
 ];
+
+const TESTABLE = ['python', 'javascript'];
+const STATUS_ICON = { passed: '✓', failed: '✗', error: '✗', timeout: '⏱', skipped: '–' };
 
 const MONACO_OPTIONS = {
   fontSize: 14,
@@ -72,14 +75,50 @@ const SOCRATIC_THEME = {
 };
 
 
+/* ── Sub-component: example test results ─────────────────────── */
+
+function TestResults({ results }) {
+  const { passed, total, cases, error } = results;
+  return (
+    <div className={styles.outputSection} aria-live="polite" aria-label="Example test results">
+      <div className={styles.sectionHeader}>
+        <span className={styles.sectionTitle}>Example tests</span>
+        {total > 0 && (
+          <span className={`${styles.exitBadge} ${passed === total ? styles.exitSuccess : styles.exitError}`}>
+            {passed}/{total} passed
+          </span>
+        )}
+      </div>
+      <div className={styles.outputContent}>
+        {error && <pre className={styles.stderrText}>{error}</pre>}
+        {cases.map((c) => (
+          <div key={c.index} className={styles.testCase}>
+            <div className={c.status === 'passed' ? styles.testPassed : c.status === 'skipped' ? '' : styles.testFailed}>
+              {STATUS_ICON[c.status]} Case {c.index + 1}: {c.status}
+            </div>
+            {c.status !== 'passed' && (
+              <>
+                <div>Input: {c.input}</div>
+                <div>Expected: {c.expected}</div>
+                {c.actual !== undefined && <div>Got: {c.actual}</div>}
+                {c.error && <pre className={styles.stderrText}>{c.error}</pre>}
+              </>
+            )}
+            {c.stdout && <pre className={styles.emptyOutput}>{c.stdout}</pre>}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 /* ── Sub-component: Input/Output console ──────────────────────── */
 
-function IOConsole({ output, stderr, exitCode, isRunning, stdin, onStdinChange, timedOut }) {
-  const hasOutput = output || stderr || isRunning;
-
+function IOConsole({ output, isRunning, stdin, onStdinChange }) {
   return (
     <div className={styles.ioPanel}>
-      {/* Stdin input */}
+      {/* Stdin input — not used by example tests */}
+      {!output?.tests && (
       <div className={styles.stdinSection}>
         <div className={styles.sectionHeader}>
           <span className={styles.sectionTitle}>Input (stdin)</span>
@@ -95,35 +134,57 @@ function IOConsole({ output, stderr, exitCode, isRunning, stdin, onStdinChange, 
           aria-label="Standard input for code execution"
         />
       </div>
+      )}
 
-      {/* Output */}
-      {hasOutput && (
+      {isRunning && (
+        <div className={styles.outputSection}>
+          <div className={styles.sectionHeader}>
+            <span className={styles.sectionTitle}>Output</span>
+            <span className={styles.runDot} aria-hidden="true" />
+          </div>
+          <pre className={styles.outputContent}>Running…</pre>
+        </div>
+      )}
+
+      {!isRunning && output?.tests && <TestResults results={output.tests} />}
+
+      {!isRunning && output && !output.tests && (
         <div className={styles.outputSection} aria-live="polite" aria-label="Code output">
           <div className={styles.sectionHeader}>
             <span className={styles.sectionTitle}>Output</span>
-            {isRunning && <span className={styles.runDot} aria-hidden="true" />}
-            {!isRunning && exitCode !== null && exitCode !== undefined && (
-              <span className={`${styles.exitBadge} ${exitCode === 0 ? styles.exitSuccess : styles.exitError}`}>
-                {exitCode === 0 ? '✓ exit 0' : `✗ exit ${exitCode}`}
-              </span>
-            )}
-            {timedOut && (
+            <span className={`${styles.exitBadge} ${output.exit_code === 0 ? styles.exitSuccess : styles.exitError}`}>
+              {output.exit_code === 0 ? '✓ exit 0' : `✗ exit ${output.exit_code}`}
+            </span>
+            {output.timed_out && (
               <span className={`${styles.exitBadge} ${styles.exitError}`}>⏱ timed out</span>
             )}
           </div>
           <pre className={styles.outputContent}>
-            {isRunning ? 'Running…' : (
-              <>
-                {output && <span>{output}</span>}
-                {stderr && <span className={styles.stderrText}>{output ? '\n' : ''}{stderr}</span>}
-                {!output && !stderr && !isRunning && <span className={styles.emptyOutput}>No output</span>}
-              </>
-            )}
+            {output.stdout && <span>{output.stdout}</span>}
+            {output.stderr && <span className={styles.stderrText}>{output.stdout ? '\n' : ''}{output.stderr}</span>}
+            {!output.stdout && !output.stderr && <span className={styles.emptyOutput}>No output</span>}
           </pre>
         </div>
       )}
     </div>
   );
+}
+
+
+/** What the tutor is told about a run. Sizes match the backend's limits. */
+function summariseTests(data, code) {
+  const failing = data.cases.filter((c) => !['passed', 'skipped'].includes(c.status));
+  return {
+    passed: data.passed,
+    total: data.total,
+    failures: failing.slice(0, 5).map((c) => ({
+      input: c.input.slice(0, 2000),
+      expected: c.expected.slice(0, 2000),
+      actual: (c.actual ?? c.status).slice(0, 2000),
+    })),
+    error: (data.error || failing.find((c) => c.error)?.error || '').slice(-4000),
+    code,
+  };
 }
 
 
@@ -136,114 +197,63 @@ export default function EditorPanel() {
   const phase        = useSessionStore((s) => s.phase);
   const setCode      = useSessionStore((s) => s.setCode);
   const setLanguage  = useSessionStore((s) => s.setLanguage);
+  const setLastRun   = useSessionStore((s) => s.setLastRun);
 
-  const [stdout, setStdout]       = useState('');
-  const [stderr, setStderr]       = useState('');
-  const [exitCode, setExitCode]   = useState(null);
-  const [timedOut, setTimedOut]   = useState(false);
+  const [output, setOutput]       = useState(null);   // run result, or { tests }
   const [isRunning, setIsRunning] = useState(false);
   const [stdin, setStdin]         = useState('');
   const [showIO, setShowIO]       = useState(false);
 
-  const editorRef   = useRef(null);
-  const codeBuffers = useRef({});    // { language: code } — preserves code per language
-  const lastProblemId = useRef(null); // track which problem's starter code was loaded
-
-  /* Sync starter code ONLY when the problem changes, not on language switch */
-  useEffect(() => {
-    if (problem?.id && problem.id !== lastProblemId.current) {
-      // New problem loaded — reset all buffers with starter code
-      lastProblemId.current = problem.id;
-      codeBuffers.current = {};
-      const starter = problem.starterCode?.[language] ?? '';
-      setCode(starter);
-      codeBuffers.current[language] = starter;
-      setStdout('');
-      setStderr('');
-      setExitCode(null);
-    }
-  }, [problem?.id]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  /* On language switch: save current code, restore target language's buffer */
-  useEffect(() => {
-    if (!problem?.id) return;
-    // Restore saved code for this language, or use starter code
-    const saved = codeBuffers.current[language];
-    if (saved !== undefined) {
-      setCode(saved);
-    } else {
-      const starter = problem?.starterCode?.[language] ?? '';
-      setCode(starter);
-      codeBuffers.current[language] = starter;
-    }
-  }, [language]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  /* Keep buffer in sync as user types */
-  const handleCodeChangeInner = useCallback((value = '') => {
-    codeBuffers.current[language] = value;
-  }, [language]);
-
   /* Register custom theme once Monaco is ready */
-  const handleEditorMount = useCallback((editor, monaco) => {
-    editorRef.current = editor;
+  const handleEditorMount = useCallback((_editor, monaco) => {
     monaco.editor.defineTheme('socratic-dark', SOCRATIC_THEME);
     monaco.editor.setTheme('socratic-dark');
   }, []);
 
-  const handleCodeChange = useCallback((value = '') => {
-    setCode(value);
-    codeBuffers.current[language] = value;
-  }, [setCode, language]);
+  const handleCodeChange = useCallback((value = '') => setCode(value), [setCode]);
 
   const handleLanguageChange = useCallback((e) => {
     setLanguage(e.target.value);
+    setOutput(null);
   }, [setLanguage]);
 
-  const handleRun = useCallback(async () => {
+  /** Shared run wrapper: progress, errors, and ignoring results for a stale problem. */
+  const execute = useCallback(async (request) => {
+    setShowIO(true);
     if (!code.trim()) {
-      setStdout('');
-      setStderr('Write some code first.');
-      setExitCode(1);
-      setShowIO(true);
+      setOutput({ stdout: '', stderr: 'Write some code first.', exit_code: 1 });
       return;
     }
-
     setIsRunning(true);
-    setStdout('');
-    setStderr('');
-    setExitCode(null);
-    setTimedOut(false);
-    setShowIO(true);
-
     try {
-      const resp = await fetch(`${API_BASE_URL}/api/execute`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          code,
-          language,
-          stdin,
-        }),
-      });
-
-      if (!resp.ok) {
-        const errText = await resp.text().catch(() => 'Unknown error');
-        setStderr(`Execution service error: ${resp.status}\n${errText}`);
-        setExitCode(1);
-      } else {
-        const data = await resp.json();
-        setStdout(data.stdout || '');
-        setStderr(data.stderr || '');
-        setExitCode(data.exit_code ?? 0);
-        setTimedOut(data.timed_out || false);
-      }
+      const { view, summary } = await request();
+      if (useSessionStore.getState().problem !== problem) return;
+      setOutput(view);
+      setLastRun(summary);
     } catch (err) {
-      setStderr(`Network error: ${err.message}`);
-      setExitCode(1);
+      setOutput({ stdout: '', stderr: err.message, exit_code: 1 });
     } finally {
       setIsRunning(false);
     }
-  }, [code, language, stdin]);
+  }, [code, problem, setLastRun]);
+
+  const handleRun = useCallback(() => execute(async () => {
+    const data = await runCode({ code, language, stdin });
+    const error = data.exit_code === 0 ? '' : (data.stderr || `Exit code ${data.exit_code}`);
+    return {
+      view: data,
+      summary: { passed: 0, total: 0, failures: [], error: error.slice(-4000), code },
+    };
+  }), [execute, code, language, stdin]);
+
+  const handleTest = useCallback(() => execute(async () => {
+    const data = await runExampleTests({ code, language, problem });
+    return {
+      view: { tests: data },
+      // Nothing ran (unsupported problem) → don't tell the tutor anything
+      summary: data.total ? summariseTests(data, code) : null,
+    };
+  }), [execute, code, language, problem]);
 
   /* Ctrl+Enter shortcut to run */
   const handleEditorKeyDown = useCallback((e) => {
@@ -282,6 +292,18 @@ export default function EditorPanel() {
           >
             ⌨
           </button>
+
+          {TESTABLE.includes(language) && problem?.examples?.length > 0 && (
+            <button
+              id="btn-run-tests"
+              className={styles.testButton}
+              onClick={handleTest}
+              disabled={isRunning || isDisabled}
+              title="Run your solution against the problem's examples"
+            >
+              ✓&nbsp; Test
+            </button>
+          )}
 
           <button
             id="btn-run-code"
@@ -329,13 +351,10 @@ export default function EditorPanel() {
       {/* I/O Console */}
       {showIO && (
         <IOConsole
-          output={stdout}
-          stderr={stderr}
-          exitCode={exitCode}
+          output={output}
           isRunning={isRunning}
           stdin={stdin}
           onStdinChange={setStdin}
-          timedOut={timedOut}
         />
       )}
     </div>

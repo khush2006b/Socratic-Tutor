@@ -291,3 +291,41 @@
   color: var(--color-text-tertiary);
   font-style: italic;
 }
+
+/* ── Example tests ──────────────────────────────────────────── */
+
+.testButton {
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-bold);
+  color: var(--color-success);
+  background: transparent;
+  border: 1px solid var(--color-success);
+  border-radius: var(--radius-sm);
+  padding: 5px var(--space-3);
+  cursor: pointer;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.testButton:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.testButton:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.testCase {
+  margin-bottom: var(--space-3);
+  overflow-wrap: anywhere;
+}
+
+.testPassed {
+  color: var(--color-success);
+}
+
+.testFailed {
+  color: var(--color-danger);
+}

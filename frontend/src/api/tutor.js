@@ -13,6 +13,7 @@
  */
 
 import useAuthStore from '../store/authStore';
+import useSessionStore from '../store/sessionStore';
 import { apiFetch, getAuthHeaders, API_BASE_URL } from './client.js';
 
 /* ── parseProblem ─────────────────────────────────────────────── */
@@ -37,6 +38,8 @@ export async function parseProblem(input) {
  *
  * SSE event types from backend:
  *   { type: 'chunk', content: '...' }
+ *   { type: 'reset' }                  — discard streamed text
+ *   { type: 'final', content: '...' }  — authoritative reply text
  *   { type: 'tags',  misconceptions, mastery, vizTriggers, waitSeconds }
  *   { type: 'grounding', grounding: {...} }
  *   { type: 'done' }
@@ -44,6 +47,8 @@ export async function parseProblem(input) {
  *
  * Callbacks:
  *   onChunk(text)          — called for each streamed text chunk
+ *   onReset()              — the reply is being regenerated
+ *   onFinal(text)          — complete reply, replaces the streamed text
  *   onTags(tagsEvent)      — called once when Gemini tag event arrives
  *   onGrounding(grounding) — called when grounding data arrives
  *   onDone(sessionId)      — called when stream ends; sessionId from X-Session-Id header
@@ -54,7 +59,7 @@ export async function parseProblem(input) {
  * @returns {AbortController}
  */
 export function streamTutorResponse(payload, callbacks = {}) {
-  const { onChunk, onTags, onGrounding, onDone, onError } = callbacks;
+  const { onChunk, onReset, onFinal, onTags, onGrounding, onDone, onError } = callbacks;
 
   const controller = new AbortController();
   const { signal } = controller;
@@ -71,10 +76,11 @@ export function streamTutorResponse(payload, callbacks = {}) {
           problem:        payload.problem ?? null,
           code:           payload.code ?? '',
           language:       payload.language ?? 'python',
-          messages:       payload.messages ?? [],
+          messages:       (payload.messages ?? []).slice(-200),
           hintLevelIndex: payload.hintLevelIndex ?? -1,
           signals:        payload.signals ?? {},
           voiceMode:      payload.voiceMode ?? false,
+          lastRun:        runContext(payload.code),
         }),
         signal,
       });
@@ -114,6 +120,12 @@ export function streamTutorResponse(payload, callbacks = {}) {
               case 'chunk':
                 onChunk?.(parsed.content);
                 break;
+              case 'reset':
+                onReset?.();
+                break;
+              case 'final':
+                onFinal?.(parsed.content);
+                break;
               case 'tags':
                 onTags?.(parsed);
                 break;
@@ -126,7 +138,7 @@ export function streamTutorResponse(payload, callbacks = {}) {
                 onDone?.(resolvedSessionId);
                 return;
               case 'error':
-                onError?.(new Error(parsed.message ?? 'Unknown stream error'));
+                onError?.(new Error(parsed.message ?? 'Unknown stream error'), parsed.sessionId || headerSessionId);
                 return;
             }
           } catch { /* malformed JSON */ }
@@ -140,6 +152,37 @@ export function streamTutorResponse(payload, callbacks = {}) {
   })();
 
   return controller;
+}
+
+/** The latest run result, flagged stale if the code has changed since. */
+function runContext(currentCode) {
+  const run = useSessionStore.getState().lastRun;
+  if (!run) return null;
+  const { code, ...result } = run;
+  return { ...result, stale: code !== currentCode };
+}
+
+/* ── Code execution ───────────────────────────────────────────── */
+
+export async function runCode({ code, language, stdin }) {
+  const res = await apiFetch('/api/execute', {
+    method: 'POST',
+    body: JSON.stringify({ code, language, stdin }),
+  });
+  return res.json();
+}
+
+export async function runExampleTests({ code, language, problem }) {
+  const res = await apiFetch('/api/execute/tests', {
+    method: 'POST',
+    body: JSON.stringify({
+      code,
+      language,
+      examples: problem.examples ?? [],
+      statement: problem.statement ?? '',
+    }),
+  });
+  return res.json();
 }
 
 /* ── requestHint ──────────────────────────────────────────────── */
@@ -170,17 +213,12 @@ export async function requestHint(nextHintIndex, context) {
  * @returns {Promise<void>}
  */
 export async function submitReflection(data) {
-  // Always use the real authenticated user's ID — never fall back to 'anonymous'
+  // The backend takes identity from the JWT; this field is informational only
   const studentId = useAuthStore.getState().userId() ?? data.studentId;
-  if (!studentId) {
-    console.warn('submitReflection: no authenticated user — reflection not saved');
-    return;
-  }
 
   const sessionId = data.sessionId;
   if (!sessionId) {
-    console.warn('submitReflection: no sessionId — reflection not saved (session was never created)');
-    return;
+    throw new Error('Nothing to save yet — send the tutor at least one message first.');
   }
 
   await apiFetch(`/api/sessions/${sessionId}/reflect`, {

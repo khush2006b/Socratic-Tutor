@@ -25,7 +25,6 @@ export default function HintLadder() {
   const problem        = useSessionStore((s) => s.problem);
   const phase          = useSessionStore((s) => s.phase);
   const hintLevelIndex = useSessionStore((s) => s.hintLevelIndex);
-  const hintsUsed      = useSessionStore((s) => s.hintsUsed);
   const code           = useSessionStore((s) => s.code);
   const escalateHint   = useSessionStore((s) => s.escalateHint);
   const addMessage     = useSessionStore((s) => s.addMessage);

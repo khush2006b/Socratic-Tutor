@@ -55,6 +55,7 @@ export default function ReflectionModal() {
   const [answers, setAnswers] = useState({});
   const [isSaving, setIsSaving] = useState(false);
   const [isSaved, setIsSaved]   = useState(false);
+  const [saveError, setSaveError] = useState('');
   const textareaRef = useRef(null);
 
   /* Focus textarea when step changes */
@@ -70,6 +71,7 @@ export default function ReflectionModal() {
       setStep(0);
       setAnswers({});
       setIsSaved(false);
+      setSaveError('');
     }
   }, [isOpen]);
 
@@ -96,6 +98,7 @@ export default function ReflectionModal() {
 
   const handleSave = useCallback(async () => {
     setIsSaving(true);
+    setSaveError('');
     try {
       const data = {
         studentId,
@@ -110,10 +113,11 @@ export default function ReflectionModal() {
         timestamp: new Date().toISOString(),
       };
       await submitReflection(data);
-      completeSession(data);
+      completeSession();
       setIsSaved(true);
     } catch (err) {
       console.error('[ReflectionModal] Save failed:', err);
+      setSaveError(err.message);
     } finally {
       setIsSaving(false);
     }
@@ -199,6 +203,12 @@ export default function ReflectionModal() {
               <Stat label="Hints used" value={`${Math.max(0, hintLevelIndex + 1)} / 4`} />
               <Stat label="Pattern" value={problem?.patterns?.[0] ?? '—'} />
             </div>
+
+            {saveError && (
+              <p role="alert" style={{ color: 'var(--color-danger)', fontSize: '0.85rem', margin: '0 24px' }}>
+                {saveError}
+              </p>
+            )}
 
             {/* Actions */}
             <div className={styles.actions}>
