@@ -7,9 +7,13 @@
  *  - studentId: anonymous UUID persisted in localStorage
  *  - sessionId: DB session ID returned by backend via X-Session-Id header
  *  - vizTriggers: list of visualization types suggested by Gemini tags
+ *
+ * The active session is persisted to localStorage, so a refresh doesn't lose
+ * the conversation or the student's code. Transient flags are not persisted.
  */
 
 import { create } from 'zustand';
+import { persist } from 'zustand/middleware';
 import useAuthStore from './authStore';
 
 /** @typedef {'idle' | 'solving' | 'stuck' | 'solved' | 'reflecting' | 'complete'} SessionPhase */
@@ -50,6 +54,8 @@ const initialState = {
   /* ── Editor ──────────────────────────────────────────────── */
   code: '',
   language: 'python',
+  codeBuffers: {},        // { language: code } — each language keeps its own draft
+  lastRun: null,          // latest run / test outcome, shared with the tutor
 
   /* ── AI tags ──────────────────────────────────────────────── */
   vizTriggers:       [],    // [{type, timestamp}]
@@ -62,6 +68,8 @@ const initialState = {
   messages: [],           // { id, role: 'tutor'|'student', content, timestamp }
   isStreaming: false,
   streamingContent: '',
+  streamController: null,   // AbortController of the in-flight reply
+  chatError: null,
 
   /* ── Hints ───────────────────────────────────────────────── */
   hintLevelIndex: -1,
@@ -74,6 +82,7 @@ const initialState = {
 
   /* ── Reflection ──────────────────────────────────────────── */
   isReflectionOpen: false,
+  previousPhase: null,      // restored if the reflection is dismissed
 
   /* ── Inferred signals (probabilistic, not authoritative) ─── */
   signals: {
@@ -89,23 +98,25 @@ const initialState = {
 
 /* ── Store ───────────────────────────────────────────────────── */
 
-const useSessionStore = create((set, get) => ({
+const useSessionStore = create(persist((set, get) => ({
   ...initialState,
+  ownerId: null,            // user the persisted session belongs to
 
   /* ── Problem actions ──────────────────────────────────────── */
 
-  setProblem: (problem) =>
+  setProblem: (problem) => {
+    get().streamController?.abort();
+    const { language } = get();
+    const starter = problem.starterCode?.[language] ?? '';
     set({
+      ...initialState,
+      studentId: getStudentId(),
+      language,
       problem,
+      code: starter,
+      codeBuffers: { [language]: starter },
       phase: 'solving',
       sessionStartTime: Date.now(),
-      sessionId: null,     // Reset — new session ID will arrive from backend
-      hintLevelIndex: -1,
-      hintsUsed: [],
-      vizTriggers: [],
-      grounding: null,
-      signals: { ...initialState.signals },
-      elapsedSeconds: 0,
       messages: [
         {
           id: crypto.randomUUID(),
@@ -114,12 +125,15 @@ const useSessionStore = create((set, get) => ({
           timestamp: new Date().toISOString(),
         },
       ],
-    }),
+    });
+  },
 
   setLoadingProblem: (isLoading) => set({ isLoadingProblem: isLoading }),
 
-  clearProblem: () =>
-    set({ ...initialState, studentId: getStudentId() }),
+  clearProblem: () => {
+    get().streamController?.abort();
+    set({ ...initialState, studentId: getStudentId() });
+  },
 
   /* ── Session ID (returned by backend) ────────────────────── */
 
@@ -128,11 +142,21 @@ const useSessionStore = create((set, get) => ({
   /* ── Editor actions ───────────────────────────────────────── */
 
   setCode: (code) => {
-    const prev = get().signals;
-    set({ code, signals: { ...prev, codeEdits: prev.codeEdits + 1 } });
+    const { signals, language, codeBuffers } = get();
+    set({
+      code,
+      codeBuffers: { ...codeBuffers, [language]: code },
+      signals: { ...signals, codeEdits: signals.codeEdits + 1 },
+    });
   },
 
-  setLanguage: (language) => set({ language }),
+  setLanguage: (language) => {
+    const { codeBuffers, problem } = get();
+    const code = codeBuffers[language] ?? problem?.starterCode?.[language] ?? '';
+    set({ language, code, codeBuffers: { ...codeBuffers, [language]: code }, lastRun: null });
+  },
+
+  setLastRun: (lastRun) => set({ lastRun }),
 
   /* ── Chat actions ─────────────────────────────────────────── */
 
@@ -160,7 +184,14 @@ const useSessionStore = create((set, get) => ({
       };
     }),
 
-  startStreaming: () => set({ isStreaming: true, streamingContent: '' }),
+  startStreaming: () => set({ isStreaming: true, streamingContent: '', chatError: null }),
+
+  setStreamController: (streamController) => set({ streamController }),
+
+  /** Replace the in-flight text (retry, correction, or the authoritative reply). */
+  replaceStream: (content) => set({ streamingContent: content }),
+
+  setChatError: (chatError) => set({ chatError }),
 
   appendStreamChunk: (chunk) =>
     set((s) => ({ streamingContent: s.streamingContent + chunk })),
@@ -254,22 +285,64 @@ const useSessionStore = create((set, get) => ({
 
   /* ── Reflection actions ───────────────────────────────────── */
 
-  openReflection: () => set({ isReflectionOpen: true, phase: 'reflecting' }),
+  openReflection: () =>
+    set((s) => ({
+      isReflectionOpen: true,
+      phase: 'reflecting',
+      previousPhase: s.phase === 'reflecting' ? s.previousPhase : s.phase,
+    })),
 
-  closeReflection: () => set({ isReflectionOpen: false }),
+  closeReflection: () =>
+    set((s) => ({
+      isReflectionOpen: false,
+      // Dismissed without saving → carry on where the student left off
+      phase: s.phase === 'reflecting' ? s.previousPhase ?? 'solving' : s.phase,
+    })),
 
-  completeSession: (data) =>
-    set({ phase: 'complete', isReflectionOpen: false }),
+  completeSession: () => set({ phase: 'complete' }),
+}), {
+  name: 'socratic_session',
+  partialize: (s) => ({
+    ownerId: s.ownerId,
+    sessionId: s.sessionId,
+    problem: s.problem,
+    code: s.code,
+    language: s.language,
+    codeBuffers: s.codeBuffers,
+    lastRun: s.lastRun,
+    messages: s.messages,
+    hintLevelIndex: s.hintLevelIndex,
+    hintsUsed: s.hintsUsed,
+    grounding: s.grounding,
+    problemSolved: s.problemSolved,
+    masteryEvents: s.masteryEvents,
+    misconceptions: s.misconceptions,
+    phase: s.phase,
+    previousPhase: s.previousPhase,
+    sessionStartTime: s.sessionStartTime,
+    elapsedSeconds: s.elapsedSeconds,
+    signals: s.signals,
+  }),
+  merge: (saved, current) => {
+    const merged = { ...current, ...saved };
+    // The reflection modal isn't persisted, so never reload into its phase
+    if (merged.phase === 'reflecting') merged.phase = merged.previousPhase ?? 'solving';
+    return merged;
+  },
 }));
 
-// ── Keep studentId in sync with auth state ────────────────────────
-// When the user signs in (or out), update sessionStore.studentId
-// so all subsequent DB writes use the real Supabase user UUID.
-useAuthStore.subscribe((authState) => {
-  const realId = authState.user?.id ?? null;
-  const current = useSessionStore.getState().studentId;
-  if (realId && realId !== current) {
-    useSessionStore.setState({ studentId: realId });
+// ── Keep identity in sync with auth state ─────────────────────────
+// A persisted session must never be shown to a different (or signed-out) user.
+useAuthStore.subscribe((authState, previous) => {
+  const userId = authState.user?.id ?? null;
+  const { ownerId, clearProblem } = useSessionStore.getState();
+
+  if (userId) {
+    if (ownerId && ownerId !== userId) clearProblem();
+    if (ownerId !== userId) useSessionStore.setState({ ownerId: userId, studentId: userId });
+  } else if (previous.user) {
+    clearProblem();
+    useSessionStore.setState({ ownerId: null });
   }
 });
 

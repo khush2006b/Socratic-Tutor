@@ -72,6 +72,8 @@ export default function NotesPage() {
   const [error, setError]         = useState(null);
   const [activeCategory, setActiveCategory] = useState(null);
   const [search, setSearch]       = useState('');
+  const [reloadKey, setReloadKey] = useState(0);
+  const loadNotes = () => setReloadKey((k) => k + 1);
 
   useEffect(() => {
     let ignore = false;
@@ -88,7 +90,7 @@ export default function NotesPage() {
         if (!ignore) setIsLoading(false);
       });
     return () => { ignore = true; };
-  }, [activeCategory]);
+  }, [activeCategory, reloadKey]);
 
   const filtered = notes.filter(n => {
     if (!search) return true;
