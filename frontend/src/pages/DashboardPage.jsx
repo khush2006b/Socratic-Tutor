@@ -353,11 +353,37 @@ function RecentSessions({ sessions }) {
 
 /* ── Main Dashboard ──────────────────────────────────────────── */
 
+function ReviewQueue({ items, onStart }) {
+  if (!items.length) return null;
+  return (
+    <section className={styles.reviewCard} aria-label="Due for review">
+      <h2 className={styles.reviewTitle}>🔁 Due for review</h2>
+      <ul className={styles.reviewList}>
+        {items.map((item) => (
+          <li key={item.id} className={styles.reviewItem}>
+            <div className={styles.reviewInfo}>
+              <span className={styles.reviewName}>{item.title}</span>
+              <span className={styles.reviewMeta}>
+                {item.reason}
+                {item.pattern ? ` · ${formatPatternName(item.pattern)}` : ''}
+              </span>
+            </div>
+            <button type="button" className={styles.reviewButton} onClick={() => onStart(item)}>
+              Review
+            </button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 export default function DashboardPage({ onNavigateToTutor }) {
   const displayName = useAuthStore(s => s.displayName?.());
   const [data, setData] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [startError, setStartError] = useState('');
 
   const setProblem = useSessionStore(s => s.setProblem);
   const setLoadingProblem = useSessionStore(s => s.setLoadingProblem);
@@ -376,6 +402,7 @@ export default function DashboardPage({ onNavigateToTutor }) {
   }, []);
 
   const handleStartProblem = useCallback(async (question) => {
+    setStartError('');
     try {
       setLoadingProblem(true);
       const problem = await parseProblem(String(question.id));
@@ -383,6 +410,7 @@ export default function DashboardPage({ onNavigateToTutor }) {
       onNavigateToTutor?.();
     } catch (e) {
       console.error('Failed to start problem:', e);
+      setStartError(e.message);
     } finally {
       setLoadingProblem(false);
     }
@@ -414,7 +442,7 @@ export default function DashboardPage({ onNavigateToTutor }) {
     );
   }
 
-  const { profile, activity_heatmap, streak, recent_sessions, daily_question, misconceptions_active } = data || {};
+  const { profile, activity_heatmap, streak, recent_sessions, daily_question, misconceptions_active, review_queue } = data || {};
 
   const today = new Date().toLocaleDateString('en-US', {
     weekday: 'long', month: 'long', day: 'numeric', year: 'numeric',
@@ -441,10 +469,15 @@ export default function DashboardPage({ onNavigateToTutor }) {
       {/* Heatmap */}
       <ActivityHeatmap heatmap={activity_heatmap || []} streak={streak || {}} />
 
+      {startError && (
+        <p className={styles.startError} role="alert">⚠ Couldn’t open that problem: {startError}</p>
+      )}
+
       {/* Content grid */}
       <div className={styles.contentGrid}>
         {/* Left column */}
         <div>
+          <ReviewQueue items={review_queue || []} onStart={handleStartProblem} />
           <DailyQuestion question={daily_question} onStart={handleStartProblem} onRefresh={handleRefreshQuestion} />
           <div style={{ marginTop: 20 }}>
             <WeaknessAlerts

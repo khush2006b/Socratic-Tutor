@@ -16,6 +16,7 @@ import useSessionStore from '../store/sessionStore';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { streamTutorResponse } from '../api/tutor';
 import TypingIndicator from './TypingIndicator';
+import { stripVoiceTags } from '../lib/voiceTags';
 import VisualizationPanel from './VisualizationPanel';
 import styles from './TutorChat.module.css';
 
@@ -35,7 +36,7 @@ function MessageBubble({ message }) {
       <div className={`${styles.bubble} ${isStudent ? styles.studentBubble : styles.tutorBubble}`}>
         <div className={`${styles.messageContent} prose`}>
           <ReactMarkdown remarkPlugins={[remarkGfm]}>
-            {message.content}
+            {stripVoiceTags(message.content)}
           </ReactMarkdown>
         </div>
         <time
@@ -59,7 +60,7 @@ function StreamingBubble({ content }) {
       <div className={`${styles.bubble} ${styles.tutorBubble}`}>
         <div className={`${styles.messageContent} prose`}>
           <ReactMarkdown remarkPlugins={[remarkGfm]}>
-            {content || ''}
+            {stripVoiceTags(content)}
           </ReactMarkdown>
           <span className={styles.cursor} aria-hidden="true" />
         </div>
@@ -92,10 +93,13 @@ export default function TutorChat() {
   const handleTagEvent   = useSessionStore((s) => s.handleTagEvent);
   const setSessionId     = useSessionStore((s) => s.setSessionId);
   const setGrounding     = useSessionStore((s) => s.setGrounding);
+  const replaceStream    = useSessionStore((s) => s.replaceStream);
+  const setController    = useSessionStore((s) => s.setStreamController);
+  const chatError        = useSessionStore((s) => s.chatError);
+  const setChatError     = useSessionStore((s) => s.setChatError);
 
   const [inputValue, setInputValue] = useState('');
   const scrollRef    = useRef(null);
-  const abortRef     = useRef(null);
   const inputRef     = useRef(null);
 
   /* Auto-scroll to bottom on new messages or visualization */
@@ -107,9 +111,6 @@ export default function TutorChat() {
       });
     }
   }, [messages, isStreaming, streamingContent, vizTriggers]);
-
-  /* Abort any in-flight stream on unmount */
-  useEffect(() => () => abortRef.current?.abort(), []);
 
   /* Voice transcript → input field */
   const handleTranscriptRef = useRef(null);
@@ -127,9 +128,6 @@ export default function TutorChat() {
   const sendMessage = useCallback(async (text) => {
     const trimmed = text.trim();
     if (!trimmed || isStreaming) return;
-
-    /* Cancel any ongoing stream */
-    abortRef.current?.abort();
 
     addMessage('student', trimmed);
     setInputValue('');
@@ -154,6 +152,8 @@ export default function TutorChat() {
       },
       {
         onChunk:  appendChunk,
+        onReset:  () => replaceStream(''),
+        onFinal:  replaceStream,
         onTags:   handleTagEvent,
         onGrounding: (grounding) => {
           setGrounding(grounding);
@@ -173,19 +173,23 @@ export default function TutorChat() {
             setSessionId(returnedSessionId);
           }
         },
-        onError: (err) => {
+        onError: (err, returnedSessionId) => {
           console.error('[TutorChat] Stream error:', err);
           finalizeStream();
+          setChatError(err.message);
+          if (returnedSessionId) setSessionId(returnedSessionId);
         },
       }
     );
 
-    abortRef.current = controller;
+    // Not aborted on unmount: the reply keeps streaming while on another tab
+    setController(controller);
   }, [
     isStreaming, problem, code, language, messages, signals,
     hintLevelIndex, studentId, sessionId,
     addMessage, startStreaming, appendChunk, finalizeStream,
     handleTagEvent, setSessionId, setGrounding,
+    replaceStream, setController, setChatError,
   ]);
 
   const handleSubmit = useCallback((e) => {
@@ -251,6 +255,10 @@ export default function TutorChat() {
 
         {isStreaming && !streamingContent && (
           <TypingIndicator />
+        )}
+
+        {chatError && (
+          <p className={styles.chatError} role="alert">⚠ {chatError}</p>
         )}
 
         {/* 📊 Algorithm Visualization (triggered by [TRIGGER_VISUALIZATION] tags) */}

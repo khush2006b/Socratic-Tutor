@@ -411,3 +411,12 @@
   from { transform: scale(0); }
   to   { transform: scale(1); }
 }
+
+.chatError {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--color-danger);
+  border-radius: 8px;
+  color: var(--color-danger);
+  font-size: 0.85rem;
+}

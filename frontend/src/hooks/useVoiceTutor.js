@@ -81,6 +81,9 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
   const handleTagEvent = useSessionStore(s => s.handleTagEvent);
   const setSessionId   = useSessionStore(s => s.setSessionId);
   const markVoice      = useSessionStore(s => s.markVoiceReasoningGiven);
+  const replaceStream  = useSessionStore(s => s.replaceStream);
+  const setController  = useSessionStore(s => s.setStreamController);
+  const setChatError   = useSessionStore(s => s.setChatError);
 
   // Always-fresh refs for async callbacks
   const messagesRef  = useRef(messages);
@@ -282,6 +285,13 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
           }
         },
 
+        // ── Reply is being regenerated → stop speaking it ───
+        onReset: () => {
+          ttsRef.current?.cancel();
+          replaceStream('');
+        },
+        onFinal: replaceStream,
+
         // ── Tags (misconceptions, mastery, wait, solved) ────
         onTags: (tagsEvent) => {
           handleTagEvent(tagsEvent);
@@ -325,6 +335,7 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
           console.error('[VoiceTutor] Stream error:', err);
           streamDoneRef.current = true;
           finalizeStream();
+          setChatError(err.message);
           onError?.(err);
           doRestartListening(); // recover — let student try again
         },
@@ -332,6 +343,7 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
     );
 
     abortRef.current = controller;
+    setController(controller);
   };
 
   // ── Public: activate voice mode ────────────────────────────────
@@ -353,19 +365,21 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
     sttRef.current?.stopListening();
     ttsRef.current?.cancel();
     abortRef.current?.abort();
+    finalizeStream();   // an aborted stream fires no callbacks
     conv.transition(VS.IDLE);
-  }, [conv]);
+  }, [conv, finalizeStream]);
 
   // ── Public: interrupt tutor mid-sentence ───────────────────────
   const interrupt = useCallback(() => {
     ttsRef.current?.cancel();
     abortRef.current?.abort();
+    finalizeStream();
     streamDoneRef.current = true;
     if (voiceActiveRef.current) {
       conv.transition(VS.LISTENING);
       sttRef.current?.startListening();
     }
-  }, [conv]);
+  }, [conv, finalizeStream]);
 
   // ── Cleanup on unmount ONLY ────────────────────────────────────
   // CRITICAL: deps must be [] — using [stt, tts] caused cleanup to
@@ -375,7 +389,10 @@ export function useVoiceTutor({ speechRate = 1.05, onError } = {}) {
       voiceActiveRef.current = false;
       sttRef.current?.stopListening();
       ttsRef.current?.cancel();
-      abortRef.current?.abort();
+      if (abortRef.current) {
+        abortRef.current.abort();
+        useSessionStore.getState().finalizeStream();
+      }
     };
   }, []);
 

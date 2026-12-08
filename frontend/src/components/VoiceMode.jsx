@@ -171,20 +171,6 @@ export default function VoiceMode({ onClose }) {
     onClose?.();
   }, [stopVoiceMode, onClose]);
 
-  // ── Browser unsupported ──────────────────────────────────────
-  if (!isSTTSupported) {
-    return (
-      <div className={styles.panel} role="dialog" aria-label="Voice mode">
-        <div className={styles.unsupported}>
-          <span>🎤</span>
-          <p>Voice input is not supported in this browser.</p>
-          <p className={styles.unsupportedSub}>Use Chrome or Edge for voice mode.</p>
-          <button className={styles.closeBtn} onClick={handleClose}>Close</button>
-        </div>
-      </div>
-    );
-  }
-
   /* ── Drag-to-move logic ──────────────────────────────────────── */
   const panelRef     = useRef(null);
   const dragOffset   = useRef({ x: 0, y: 0 });
@@ -221,6 +207,20 @@ export default function VoiceMode({ onClose }) {
   const onPointerUp = useCallback(() => {
     setIsDragging(false);
   }, []);
+
+  // ── Browser unsupported ──────────────────────────────────────
+  if (!isSTTSupported) {
+    return (
+      <div className={styles.panel} role="dialog" aria-label="Voice mode">
+        <div className={styles.unsupported}>
+          <span>🎤</span>
+          <p>Voice input is not supported in this browser.</p>
+          <p className={styles.unsupportedSub}>Use Chrome or Edge for voice mode.</p>
+          <button className={styles.closeBtn} onClick={handleClose}>Close</button>
+        </div>
+      </div>
+    );
+  }
 
   const panelStyle = pos
     ? { position: 'fixed', left: pos.x, top: pos.y, bottom: 'auto', right: 'auto' }

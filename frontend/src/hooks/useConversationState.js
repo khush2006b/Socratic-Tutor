@@ -56,7 +56,7 @@ export function useConversationState({ onTransition } = {}) {
     const allowed = ALLOWED[current] ?? [];
 
     if (!allowed.includes(next)) {
-      if (process.env.NODE_ENV !== 'production') {
+      if (import.meta.env.DEV) {
         console.warn(`[VoiceState] Invalid: ${current} → ${next}`);
       }
       return false;
