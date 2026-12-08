@@ -10,7 +10,9 @@ POST /api/tutor/stream
   5. Returns X-Session-Id header for the frontend to persist
 
 SSE event types:
-  { type: "chunk",  content: "..." }
+  { type: "chunk",  content: "..." }       internal tags already removed
+  { type: "reset" }                        discard streamed text (retry / correction)
+  { type: "final",  content: "..." }       authoritative reply text
   { type: "tags",   misconceptions: [...], mastery: [...], vizTriggers: [...] }
   { type: "error",  message: "..." }
   { type: "done" }
@@ -18,13 +20,17 @@ SSE event types:
 
 import json
 import logging
-from fastapi import APIRouter, BackgroundTasks, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 
 from ..models.tutor import TutorStreamRequest
-from ..middleware.auth import get_current_user_full, AuthUser
+from ..middleware.auth import AuthUser
+from ..services.llm import content_text
+from ..services.ratelimit import rate_limit
+from ..services.tag_parser import StreamTagFilter
 from ..services.session_manager import (
     create_session,
+    get_session,
     update_session,
     upsert_student_profile,
     mark_problem_solved,
@@ -38,6 +44,10 @@ from ..graph.tutor_graph import tutor_graph
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/tutor", tags=["tutor"])
 
+# Only these graph nodes produce text meant for the student. Other LLM calls
+# (e.g. the grounding drift check) must never reach the stream.
+_REPLY_NODES = {"generate_response", "regenerate_corrected"}
+
 
 def _sse(payload: dict) -> str:
     return f"data: {json.dumps(payload)}\n\n"
@@ -47,7 +57,7 @@ def _sse(payload: dict) -> str:
 async def tutor_stream(
     request: TutorStreamRequest,
     background_tasks: BackgroundTasks,
-    auth: AuthUser = Depends(get_current_user_full),
+    auth: AuthUser = Depends(rate_limit("tutor", 30)),
 ):
     """
     Stream Socratic tutor response via Server-Sent Events.
@@ -67,6 +77,13 @@ async def tutor_stream(
     # ── Create session on first message ───────────────────────────
     session_id = request.session_id
     grounding_json = {}
+
+    if session_id:
+        existing = await get_session(session_id)
+        if existing is None:
+            session_id = None   # stale id (e.g. server restarted) → start fresh
+        elif existing.get("student_id") != student_id:
+            raise HTTPException(status_code=404, detail="Session not found")
 
     if not session_id and request.problem:
         session_id = await create_session(
@@ -107,11 +124,11 @@ async def tutor_stream(
                 logger.debug("Grounding load failed: %s", exc)
                 grounding_json = {}
 
-    # ── Persist student message in background ──────────────────────
+    # ── Persist student message (before the reply, to keep order) ──
     if session_id and request.messages:
         last = request.messages[-1]
         if last.role == "student":
-            background_tasks.add_task(save_message, session_id, "student", last.content)
+            await save_message(session_id, "student", last.content)
 
     # ── Update session metadata in background ──────────────────────
     if session_id:
@@ -133,6 +150,7 @@ async def tutor_stream(
         "hint_level_index": request.hint_level_index,
         "signals":          request.signals.model_dump(by_alias=False),
         "voice_mode":       request.voice_mode,
+        "last_run":         request.last_run.model_dump() if request.last_run else None,
         # Grounding (injected into every prompt)
         "grounding_json":   grounding_json,
         "student_grounding": {},
@@ -151,84 +169,82 @@ async def tutor_stream(
     async def event_generator():
         final_output = {}
         had_error    = False
+        sent_text    = False
+        tag_filter   = StreamTagFilter(keep_voice_tags=request.voice_mode)
+
+        def error_event(message: str) -> str:
+            return _sse({"type": "error", "message": message, "sessionId": session_id or ""})
 
         try:
             async for event in tutor_graph.astream_events(graph_state, version="v2"):
                 event_type = event.get("event", "")
-                event_name = event.get("name", "")
+                from_reply = event.get("metadata", {}).get("langgraph_node") in _REPLY_NODES
 
-                # Stream LLM tokens to frontend
-                if event_type == "on_chat_model_stream":
+                # A second model run replaces whatever the first one streamed
+                if event_type == "on_chat_model_start" and from_reply:
+                    tag_filter.reset()
+                    if sent_text:
+                        yield _sse({"type": "reset"})
+                        sent_text = False
+
+                elif event_type == "on_chat_model_stream" and from_reply:
                     chunk = event["data"].get("chunk")
-                    if chunk and hasattr(chunk, "content") and chunk.content:
-                        yield _sse({"type": "chunk", "content": chunk.content})
+                    visible = tag_filter.feed(content_text(getattr(chunk, "content", "")))
+                    if visible:
+                        sent_text = True
+                        yield _sse({"type": "chunk", "content": visible})
 
                 # Capture final graph output
-                elif event_type == "on_chain_end" and event_name == "LangGraph":
+                elif event_type == "on_chain_end" and event.get("name") == "LangGraph":
                     final_output = event["data"].get("output", {})
-
-                # Node-level errors
-                elif event_type == "on_chain_error":
-                    err_msg = str(event["data"].get("error", "Unknown error"))
-                    logger.error("Graph node error: %s", err_msg)
-                    yield _sse({"type": "error", "message": err_msg})
-                    had_error = True
 
         except Exception as exc:
             logger.exception("Graph streaming error: %s", exc)
-            yield _sse({"type": "error", "message": str(exc)})
+            yield error_event("The tutor hit an unexpected error. Please try again.")
             had_error = True
 
-        # ── After stream: persist tutor response + tags ────────────
-        if not had_error and final_output and session_id:
+        if not had_error and final_output.get("error"):
+            yield error_event(final_output["error"])
+
+        elif not had_error and final_output:
+            # Send the authoritative reply: covers non-streamed and corrected replies
+            final_filter = StreamTagFilter(keep_voice_tags=request.voice_mode)
             full_response = final_output.get("full_response", "")
-            raw_tags      = final_output.get("parsed_tags", {})
+            reply = (final_filter.feed(full_response) + final_filter.flush()).strip()
+            if reply:
+                yield _sse({"type": "final", "content": reply})
 
-            # NOTE: Tags (misconceptions + mastery events) are already persisted
-            #       by the LangGraph persist_data node — do NOT persist again here.
-            #       The router only handles: (1) mark_problem_solved, (2) SSE tags event.
-            if raw_tags:
-                problem_solved = raw_tags.get("problem_solved", False)
+            # Tags are already persisted by the graph's persist_data node
+            raw_tags = final_output.get("parsed_tags", {})
+            problem_solved = raw_tags.get("problem_solved", False)
 
-                # If problem solved, update session phase + profile immediately
-                if problem_solved and session_id:
-                    background_tasks.add_task(
-                        mark_problem_solved,
-                        session_id = session_id,
-                        student_id = student_id,
-                    )
+            if problem_solved and session_id:
+                background_tasks.add_task(
+                    mark_problem_solved,
+                    session_id = session_id,
+                    student_id = student_id,
+                )
 
-                # Emit tags event to frontend (always if anything useful)
-                misconceptions = raw_tags.get("misconceptions", [])
-                mastery        = raw_tags.get("mastery_events", [])
-                viz_triggers   = raw_tags.get("visualizations", [])
-                if misconceptions or mastery or viz_triggers or problem_solved:
-                    yield _sse({
-                        "type":          "tags",
-                        "misconceptions": misconceptions,
-                        "mastery":        mastery,
-                        "vizTriggers":    viz_triggers,
-                        "waitSeconds":    raw_tags.get("wait_seconds"),
-                        "problemSolved":  problem_solved,
-                    })
+            misconceptions = raw_tags.get("misconceptions", [])
+            mastery        = raw_tags.get("mastery_events", [])
+            viz_triggers   = raw_tags.get("visualizations", [])
+            wait_seconds   = raw_tags.get("wait_seconds")
+            if misconceptions or mastery or viz_triggers or problem_solved or wait_seconds:
+                yield _sse({
+                    "type":           "tags",
+                    "misconceptions": misconceptions,
+                    "mastery":        mastery,
+                    "vizTriggers":    viz_triggers,
+                    "waitSeconds":    wait_seconds,
+                    "problemSolved":  problem_solved,
+                })
 
-            # Surface any LLM error from inside the graph
-            err = final_output.get("error")
-            if err:
-                yield _sse({"type": "error", "message": err})
-
-            # Drift is now handled by the graph pipeline — if drift was detected,
-            # the response was regenerated before reaching this point.
             drift = final_output.get("drift_warnings", [])
             if drift:
-                logger.info("Drift warnings survived correction (kept for observability): %s", drift)
+                logger.info("Drift warnings survived correction: %s", drift)
 
-        # Send grounding to frontend (first message or whenever available)
         if grounding_json:
-            yield _sse({
-                "type": "grounding",
-                "grounding": grounding_json,
-            })
+            yield _sse({"type": "grounding", "grounding": grounding_json})
 
         yield _sse({"type": "done", "sessionId": session_id or ""})
 

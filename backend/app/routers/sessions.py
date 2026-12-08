@@ -9,13 +9,14 @@ GET  /api/sessions/student/me/misconceptions → active misconceptions
 
 import logging
 from datetime import datetime, timezone
-from fastapi import APIRouter, BackgroundTasks, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 
 from ..middleware.auth import get_current_user_full, AuthUser
 from ..models.session import ReflectionSubmission, SessionSummary
 from ..services.session_manager import (
     save_reflection,
     end_session,
+    get_session,
     get_student_sessions,
     get_student_misconceptions,
     upsert_student_profile,
@@ -52,6 +53,25 @@ async def save_session_reflection(
 
     saved_at = datetime.now(timezone.utc).isoformat()
 
+    session = await get_session(session_id)
+    if not session or session.get("student_id") != student_id:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    summary = SessionSummary(
+        session_id=session_id,
+        problem_id=reflection.problem_id,
+        reflection=reflection,
+        saved_at=saved_at,
+    )
+    if session.get("ended_at"):
+        return summary   # already saved; don't double-count on retry
+
+    # Solved means the tutor confirmed it — ending a session is not solving it.
+    solved = bool(session.get("solved_at"))
+
+    # End the session before queueing work so a second submit is a no-op
+    await end_session(session_id, elapsed_seconds=reflection.elapsed_seconds, phase="complete")
+
     # Persist reflection
     background_tasks.add_task(
         save_reflection,
@@ -62,14 +82,6 @@ async def save_session_reflection(
         answers=reflection.answers,
         hints_used=reflection.hints_used,
         elapsed_seconds=reflection.elapsed_seconds,
-    )
-
-    # End session
-    background_tasks.add_task(
-        end_session,
-        session_id=session_id,
-        elapsed_seconds=reflection.elapsed_seconds,
-        phase="complete",
     )
 
     # Update profile stats on session completion (increments counters + arrays)
@@ -97,7 +109,7 @@ async def save_session_reflection(
         elapsed_seconds= reflection.elapsed_seconds,
     )
 
-    # Log solved problem + rebuild cognitive profile
+    # Log the attempt + rebuild cognitive profile
     problem_data = reflection.problem_data or {}
     pattern = (problem_data.get("patterns") or ["general"])[0] if problem_data else "general"
     difficulty = problem_data.get("difficulty", "Medium") if problem_data else "Medium"
@@ -113,6 +125,7 @@ async def save_session_reflection(
         hints_used      = reflection.hints_used,
         elapsed_seconds = reflection.elapsed_seconds,
         messages        = reflection.messages or [],
+        solved          = solved,
     )
 
     background_tasks.add_task(
@@ -132,17 +145,12 @@ async def save_session_reflection(
         elapsed_seconds = reflection.elapsed_seconds,
     )
 
-    return SessionSummary(
-        session_id=session_id,
-        problem_id=reflection.problem_id,
-        reflection=reflection,
-        saved_at=saved_at,
-    )
+    return summary
 
 
 @router.get("/student/me")
 async def list_my_sessions(
-    limit: int = 20,
+    limit: int = Query(default=20, ge=1, le=100),
     auth: AuthUser = Depends(get_current_user_full),
 ):
     """Return the authenticated student's recent sessions."""

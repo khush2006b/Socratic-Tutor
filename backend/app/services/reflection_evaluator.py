@@ -17,7 +17,7 @@ import logging
 import re
 from typing import Optional
 
-from .gemini import get_gemini_model
+from . import llm
 from .database import get_db
 
 logger = logging.getLogger(__name__)
@@ -79,12 +79,6 @@ async def evaluate_reflection_quality(
         logger.info("Reflection eval skipped — no substantive answers for session %s", session_id)
         return None
 
-    try:
-        model = get_gemini_model()
-    except Exception as exc:
-        logger.warning("Reflection eval skipped — Gemini unavailable: %s", exc)
-        return None
-
     difficulty = (problem_data or {}).get("difficulty", "Medium")
     patterns = (problem_data or {}).get("patterns", [])
     pattern = patterns[0] if patterns else "unknown"
@@ -102,18 +96,9 @@ async def evaluate_reflection_quality(
         transfer_answer= (answers.get("transfer") or "").strip() or "—",
     )
 
+    raw = ""
     try:
-        response = await asyncio.to_thread(
-            lambda: model.generate_content(
-                prompt,
-                generation_config={
-                    "temperature": 0.2,
-                    "response_mime_type": "application/json",
-                    "max_output_tokens": 512,
-                },
-            )
-        )
-        raw = response.text.strip()
+        raw = await llm.generate_text(prompt, json_mode=True)
         result = json.loads(raw)
 
         quality = result.get("quality_level", "surface")

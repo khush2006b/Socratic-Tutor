@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from ..services.database import get_db
-from ..services.gemini import get_gemini_model
+from ..services import llm
 
 logger = logging.getLogger(__name__)
 
@@ -59,10 +59,11 @@ async def log_solved_problem(
     hints_used: int,
     elapsed_seconds: int,
     messages: list[dict],
+    solved: bool,
 ) -> Optional[dict]:
     """
-    Record a solved problem entry with AI-extracted strategy and mistake.
-    Called when [PROBLEM_SOLVED] fires or during reflection.
+    Record a finished attempt with AI-extracted strategy and mistake.
+    Only solved attempts earn a mastery level.
     """
     db = get_db()
     if not db:
@@ -70,7 +71,9 @@ async def log_solved_problem(
         return None
 
     # Determine mastery level heuristically
-    if hints_used == 0 and elapsed_seconds < 600:
+    if not solved:
+        mastery_level = None
+    elif hints_used == 0 and elapsed_seconds < 600:
         mastery_level = "generalisation"
     elif hints_used <= 1:
         mastery_level = "application"
@@ -81,20 +84,12 @@ async def log_solved_problem(
     strategy_used = None
     key_mistake = None
     try:
-        model = get_gemini_model()
         conversation = _build_conversation_snippet(messages)
         if conversation:
-            response = await asyncio.to_thread(
-                lambda: model.generate_content(
-                    _EXTRACT_PROMPT.safe_substitute(conversation=conversation),
-                    generation_config={
-                        "temperature": 0.2,
-                        "response_mime_type": "application/json",
-                        "max_output_tokens": 256,
-                    },
-                )
+            raw = await llm.generate_text(
+                _EXTRACT_PROMPT.safe_substitute(conversation=conversation),
+                json_mode=True,
             )
-            raw = response.text.strip() if response.text else ""
             # Robust parse: strip markdown fences, extract JSON object
             raw = _re.sub(r'^```\w*\s*\n?', '', raw, flags=_re.MULTILINE)
             raw = _re.sub(r'\n?```\s*$', '', raw, flags=_re.MULTILINE)
@@ -130,7 +125,7 @@ async def log_solved_problem(
         "problem_title": problem_title,
         "pattern": pattern,
         "difficulty": difficulty,
-        "solved": True,
+        "solved": solved,
         "hints_used": hints_used,
         "elapsed_seconds": elapsed_seconds,
         "strategy_used": strategy_used,
@@ -145,9 +140,11 @@ async def log_solved_problem(
         )
         if result.data:
             logger.info(
-                "Logged solved problem: %s (pattern=%s, mastery=%s)",
-                problem_title, pattern, mastery_level,
+                "Logged attempt: %s (pattern=%s, solved=%s, mastery=%s)",
+                problem_title, pattern, solved, mastery_level,
             )
+            if not solved:
+                return result.data[0]
 
             # ── Auto-mark daily recommendation as solved ──────────
             try:
@@ -197,13 +194,14 @@ async def rebuild_student_profile(student_id: str) -> None:
         mastery_rank = {"recognition": 1, "application": 2, "generalisation": 3}
         rank_to_name = {1: "recognition", 2: "application", 3: "generalisation"}
 
-        for sp in solved:
+        completed = [sp for sp in solved if sp.get("solved")]
+        for sp in completed:
             pat = sp.get("pattern")
             if not pat:
                 continue
             if pat not in pattern_mastery:
                 pattern_mastery[pat] = {
-                    "level": sp.get("mastery_level", "recognition"),
+                    "level": sp.get("mastery_level") or "recognition",
                     "attempts": 0,
                     "last_seen": sp.get("solved_at", ""),
                 }
@@ -282,7 +280,7 @@ async def rebuild_student_profile(student_id: str) -> None:
 
         # 6. Build recent strategies from last 5 solved problems
         recent_strategies = []
-        for sp in solved[:5]:
+        for sp in completed[:5]:
             recent_strategies.append({
                 "problem": sp.get("problem_title", "Unknown"),
                 "pattern": sp.get("pattern", "unknown"),

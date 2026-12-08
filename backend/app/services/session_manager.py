@@ -73,6 +73,30 @@ async def create_session(
     return session_id
 
 
+async def get_session(session_id: str) -> Optional[dict]:
+    """
+    Return the session's ownership and status fields, or None if it does not exist.
+    Database errors propagate: an ownership check must never fail open.
+    """
+    if session_id in _sessions:
+        return _sessions[session_id]
+    db = get_db()
+    if not db:
+        return None
+    try:
+        uuid.UUID(session_id)
+    except ValueError:
+        return None
+    result = await asyncio.to_thread(
+        lambda: db.table("sessions")
+            .select("id, student_id, phase, solved_at, ended_at")
+            .eq("id", session_id)
+            .limit(1)
+            .execute()
+    )
+    return result.data[0] if result.data else None
+
+
 async def update_session(session_id: str, **fields) -> None:
     """Update specific session fields."""
     db = get_db()
@@ -109,6 +133,11 @@ async def mark_problem_solved(session_id: str, student_id: str) -> None:
     """
     logger.info("Problem solved — session=%s, student=%s", session_id, student_id[:8] + "…")
     db = get_db()
+
+    # The tutor can emit the tag again later; count each session only once.
+    session = await get_session(session_id)
+    if session and session.get("solved_at"):
+        return
 
     # Mark session as solved
     await update_session(session_id, phase="solved", solved_at=_now())
@@ -466,7 +495,7 @@ async def load_calibration_state(session_id: str) -> dict | None:
     """
     db = get_db()
     if not db:
-        return None
+        return _sessions.get(session_id, {}).get("calibration_state") or None
 
     try:
         result = await asyncio.to_thread(
@@ -490,6 +519,8 @@ async def save_calibration_state(session_id: str, state: dict) -> None:
     """
     db = get_db()
     if not db:
+        if session_id in _sessions:
+            _sessions[session_id]["calibration_state"] = state
         return
 
     try:
