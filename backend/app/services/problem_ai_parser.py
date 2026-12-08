@@ -13,11 +13,9 @@ the fields in JSON format.
 import json
 import re
 import logging
-import base64
-from typing import Optional
 
 from ..models.problem import Problem
-from ..config import get_settings
+from . import llm
 
 logger = logging.getLogger(__name__)
 
@@ -55,21 +53,9 @@ async def parse_problem_from_text(problem_text: str) -> Problem:
     Parse a pasted problem statement into a structured Problem object.
     Uses Gemini to extract fields in JSON format.
     """
-    from langchain_google_genai import ChatGoogleGenerativeAI
-    from langchain_core.messages import HumanMessage
-
-    settings = get_settings()
-    from .gemini import get_current_api_key
-    llm = ChatGoogleGenerativeAI(
-        model=settings.gemini_model,
-        google_api_key=get_current_api_key(),
-        temperature=0,
-        max_retries=0,
-    )
-
     prompt = PARSE_PROMPT + "\n\n" + problem_text.strip()
-    response = await llm.ainvoke([HumanMessage(content=prompt)])
-    return _parse_gemini_json(response.content)
+    raw = await llm.generate_text(prompt, max_tokens=8192, json_mode=True)
+    return _parse_gemini_json(raw)
 
 
 async def parse_problem_from_image(image_data: str, mime_type: str = "image/png") -> Problem:
@@ -77,25 +63,18 @@ async def parse_problem_from_image(image_data: str, mime_type: str = "image/png"
     Parse a problem from a base64-encoded image using Gemini vision.
     image_data: base64 string (without data:... prefix)
     """
-    import google.generativeai as genai
     from langchain_core.messages import HumanMessage
 
-    settings = get_settings()
-
-    # Use google-generativeai directly for multimodal (image) input
-    from .gemini import get_current_api_key
-    genai.configure(api_key=get_current_api_key())
-    model = genai.GenerativeModel(model_name=settings.gemini_model)
-
-    image_bytes = base64.b64decode(image_data)
-
-    prompt_parts = [
-        PARSE_PROMPT + "\n\n[The problem is shown in the attached image. Read it carefully and extract all fields.]",
-        {"mime_type": mime_type, "data": image_bytes},
-    ]
-
-    response = model.generate_content(prompt_parts)
-    return _parse_gemini_json(response.text)
+    message = HumanMessage(content=[
+        {
+            "type": "text",
+            "text": PARSE_PROMPT + "\n\n[The problem is shown in the attached image. "
+                    "Read it carefully and extract all fields.]",
+        },
+        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image_data}"}},
+    ])
+    raw = await llm.invoke([message], max_tokens=8192, json_mode=True)
+    return _parse_gemini_json(raw)
 
 
 def _parse_gemini_json(raw: str) -> Problem:
