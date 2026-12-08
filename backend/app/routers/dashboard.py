@@ -15,7 +15,9 @@ from fastapi import APIRouter, Depends
 
 from ..middleware.auth import get_current_user_full, AuthUser
 from ..services.database import get_db
-from ..config import get_settings
+from ..services import llm
+from ..services.ratelimit import rate_limit
+from ..services.review import build_review_queue
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
@@ -51,25 +53,9 @@ Respond with ONLY valid JSON (no markdown fences):
 
 async def _generate_question_with_ai(profile: dict, solved_ids: list) -> dict:
     """Use Gemini to recommend a daily question based on student profile."""
-    import google.generativeai as genai
-    from ..services.gemini import get_current_api_key
     import re
 
     try:
-        settings = get_settings()
-        genai.configure(api_key=get_current_api_key())
-
-        # Use a CLEAN model — no Socratic system prompt.
-        # The tutoring model's system instruction tells it to never give answers
-        # and always ask questions, which breaks clean JSON generation.
-        model = genai.GenerativeModel(
-            model_name=settings.gemini_model,
-            generation_config=genai.GenerationConfig(
-                temperature=0.7,
-                max_output_tokens=300,
-            ),
-        )
-
         prompt = DAILY_Q_PROMPT.format(
             weak_patterns=profile.get("weak_patterns", []),
             strong_patterns=profile.get("strength_fingerprint", []),
@@ -78,9 +64,7 @@ async def _generate_question_with_ai(profile: dict, solved_ids: list) -> dict:
             solved_ids=solved_ids[:100],
         )
 
-        response = await asyncio.to_thread(model.generate_content, prompt)
-
-        text = response.text.strip()
+        text = await llm.generate_text(prompt, json_mode=True)
         # Strip markdown fences if present
         if text.startswith("```"):
             text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
@@ -153,6 +137,7 @@ async def _get_or_create_daily_question(student_id: str, profile: dict) -> dict:
                 lambda: db.table("solved_problems")
                     .select("problem_id")
                     .eq("student_id", student_id)
+                    .eq("solved", True)
                     .execute()
             )
             solved_ids = [r["problem_id"] for r in (res.data or []) if r.get("problem_id")]
@@ -255,38 +240,22 @@ def _compute_streak_and_heatmap(solved_rows: list) -> tuple[dict, list]:
         d = (today - timedelta(days=i)).isoformat()
         heatmap.append({"date": d, "count": date_counts.get(d, 0)})
 
-    # Compute streaks
-    sorted_dates = sorted(set(date_counts.keys()))
-    current_streak = 0
-    max_streak = 0
-    streak = 0
+    # Longest run of consecutive days
+    days = sorted(datetime.fromisoformat(d).date() for d in date_counts)
+    max_streak = streak = 0
     prev = None
-
-    for d_str in sorted_dates:
-        d = datetime.fromisoformat(d_str).date()
-        if prev and (d - prev).days == 1:
-            streak += 1
-        else:
-            streak = 1
+    for day in days:
+        streak = streak + 1 if prev and (day - prev).days == 1 else 1
         max_streak = max(max_streak, streak)
-        prev = d
+        prev = day
 
-    # Current streak (must include today or yesterday)
+    # Current run ends today, or yesterday if nothing is solved yet today
+    active = set(days)
+    day = today if today in active else today - timedelta(days=1)
     current_streak = 0
-    check_date = today
-    for i in range(len(sorted_dates)):
-        d_str = sorted_dates[-(i + 1)]
-        d = datetime.fromisoformat(d_str).date()
-        if d == check_date:
-            current_streak += 1
-            check_date = check_date - timedelta(days=1)
-        elif d == check_date - timedelta(days=1):
-            # Allow gap for today (haven't solved yet today)
-            check_date = d
-            current_streak += 1
-            check_date = check_date - timedelta(days=1)
-        else:
-            break
+    while day in active:
+        current_streak += 1
+        day -= timedelta(days=1)
 
     return {
         "current": current_streak,
@@ -321,7 +290,7 @@ async def get_dashboard(auth: AuthUser = Depends(get_current_user_full)):
         "recent_strategies": [],
         "patterns_seen": [],
     }
-    solved_rows = []
+    attempt_rows = []
     recent_sessions = []
     misconceptions = []
 
@@ -353,7 +322,7 @@ async def get_dashboard(auth: AuthUser = Depends(get_current_user_full)):
         except Exception as exc:
             logger.warning("Failed to load student profile: %s", exc)
 
-        # 2. Solved problems (for heatmap + streak)
+        # 2. All attempts (review queue needs the unsolved ones too)
         try:
             res = await asyncio.to_thread(
                 lambda: db.table("solved_problems")
@@ -362,7 +331,7 @@ async def get_dashboard(auth: AuthUser = Depends(get_current_user_full)):
                     .order("solved_at", desc=True)
                     .execute()
             )
-            solved_rows = res.data or []
+            attempt_rows = res.data or []
         except Exception as exc:
             logger.warning("Failed to load solved problems: %s", exc)
 
@@ -395,7 +364,9 @@ async def get_dashboard(auth: AuthUser = Depends(get_current_user_full)):
         except Exception as exc:
             logger.warning("Failed to load misconceptions: %s", exc)
 
-    # 5. Compute streak + heatmap
+    # 5. Compute streak + heatmap (solves only) and what is due for review
+    solved_rows = [r for r in attempt_rows if r.get("solved")]
+    review_queue = build_review_queue(attempt_rows, datetime.now(timezone.utc).date())
     streak, heatmap = _compute_streak_and_heatmap(solved_rows)
 
     # 6. Daily question — persistent AI recommendation
@@ -408,6 +379,7 @@ async def get_dashboard(auth: AuthUser = Depends(get_current_user_full)):
         "recent_sessions": recent_sessions,
         "solved_problems": solved_rows[:10],
         "daily_question": daily_question,
+        "review_queue": review_queue,
         "misconceptions_active": misconceptions,
     }
 
@@ -415,7 +387,7 @@ async def get_dashboard(auth: AuthUser = Depends(get_current_user_full)):
 # ── Skip / Refresh endpoint ──────────────────────────────────────
 
 @router.post("/question/refresh")
-async def refresh_daily_question(auth: AuthUser = Depends(get_current_user_full)):
+async def refresh_daily_question(auth: AuthUser = Depends(rate_limit("daily-question", 6))):
     """Skip current daily question, generate a new AI recommendation."""
     student_id = auth.id
     db = get_db()
@@ -424,10 +396,12 @@ async def refresh_daily_question(auth: AuthUser = Depends(get_current_user_full)
     profile = {}
     if db:
         try:
-            res = db.table("student_profiles") \
-                .select("*") \
-                .eq("student_id", student_id) \
-                .execute()
+            res = await asyncio.to_thread(
+                lambda: db.table("student_profiles")
+                    .select("*")
+                    .eq("student_id", student_id)
+                    .execute()
+            )
             if res.data:
                 profile = res.data[0]
         except Exception:

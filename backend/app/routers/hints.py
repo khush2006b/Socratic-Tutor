@@ -10,7 +10,8 @@ POST /api/hints
 import logging
 from fastapi import APIRouter, Depends, HTTPException
 
-from ..middleware.auth import get_current_user_full, AuthUser
+from ..middleware.auth import AuthUser
+from ..services.ratelimit import rate_limit
 from ..models.tutor import HintRequest, HintResponse
 from ..graph.hint_graph import hint_graph
 
@@ -28,7 +29,7 @@ HINT_LEVEL_LABELS = {
 @router.post("", response_model=HintResponse)
 async def get_hint(
     request: HintRequest,
-    auth: AuthUser = Depends(get_current_user_full),
+    auth: AuthUser = Depends(rate_limit("hints", 15)),
 ):
     """
     Generate a contextual Socratic hint at the requested level.
@@ -57,4 +58,4 @@ async def get_hint(
 
     except Exception as exc:
         logger.exception("Hint generation failed: %s", exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(status_code=502, detail="Could not generate a hint. Please try again.")

@@ -12,10 +12,11 @@ Problem ingestion endpoints — three modes:
 
 import logging
 import re
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 
 from ..models.problem import Problem
+from ..services.ratelimit import rate_limit
 from ..data.problems import get_problem_by_id, list_all_problems
 from ..services.problem_fetcher import (
     fetch_problem_by_number,
@@ -36,19 +37,23 @@ class FromNumberRequest(BaseModel):
     number: int
 
 class FromTextRequest(BaseModel):
-    text: str
+    text: str = Field(max_length=20_000)
 
 class FromImageRequest(BaseModel):
-    image: str          # base64, no data:... prefix
-    mime: str = "image/png"
+    image: str = Field(max_length=8_000_000)   # base64, no data:... prefix
+    mime: str = Field(default="image/png", pattern=r"^image/(png|jpeg|webp|gif)$")
 
 class ParseRequest(BaseModel):
-    input: str
+    input: str = Field(max_length=20_000)
+
+
+# Fetching and parsing cost LLM quota / outbound requests, so they need a user.
+_limited = [Depends(rate_limit("problems", 15))]
 
 
 # ── Endpoints ─────────────────────────────────────────────────────
 
-@router.post("/from-number", response_model=Problem)
+@router.post("/from-number", response_model=Problem, dependencies=_limited)
 async def problem_from_number(req: FromNumberRequest):
     """
     Fetch any LeetCode problem by its number using the LeetCode GraphQL API.
@@ -64,11 +69,11 @@ async def problem_from_number(req: FromNumberRequest):
             return p
         raise HTTPException(
             status_code=404,
-            detail=f"Problem #{req.number} not found. {exc}",
+            detail=f"Problem #{req.number} not found. It may be premium-only, or LeetCode is unreachable.",
         )
 
 
-@router.post("/from-text", response_model=Problem)
+@router.post("/from-text", response_model=Problem, dependencies=_limited)
 async def problem_from_text(req: FromTextRequest):
     """
     Parse a pasted problem statement (any format) using Gemini.
@@ -83,10 +88,10 @@ async def problem_from_text(req: FromTextRequest):
         return await parse_problem_from_text(req.text)
     except Exception as exc:
         logger.exception("Text parse failed: %s", exc)
-        raise HTTPException(status_code=500, detail=f"Failed to parse problem: {exc}")
+        raise HTTPException(status_code=500, detail="Failed to parse the problem. Please try again.")
 
 
-@router.post("/from-image", response_model=Problem)
+@router.post("/from-image", response_model=Problem, dependencies=_limited)
 async def problem_from_image(req: FromImageRequest):
     """
     Parse a problem from a screenshot/photo using Gemini vision.
@@ -98,10 +103,10 @@ async def problem_from_image(req: FromImageRequest):
         return await parse_problem_from_image(req.image, req.mime)
     except Exception as exc:
         logger.exception("Image parse failed: %s", exc)
-        raise HTTPException(status_code=500, detail=f"Failed to parse image: {exc}")
+        raise HTTPException(status_code=500, detail="Failed to read the image. Please try again.")
 
 
-@router.post("/parse", response_model=Problem)
+@router.post("/parse", response_model=Problem, dependencies=_limited)
 async def parse_problem_legacy(req: ParseRequest):
     """
     Legacy endpoint: auto-detect input type and resolve.
@@ -121,7 +126,8 @@ async def parse_problem_legacy(req: ParseRequest):
         try:
             return await fetch_problem_by_slug(slug)
         except Exception as exc:
-            raise HTTPException(status_code=404, detail=str(exc))
+            logger.warning("LeetCode fetch failed for %s: %s", slug, exc)
+            raise HTTPException(status_code=404, detail="Could not fetch that LeetCode problem.")
 
     # 3. Try parsing as text (pasted problem)
     if len(text) > 50:
@@ -154,7 +160,7 @@ async def list_problems():
     ]
 
 
-@router.get("/{problem_id}", response_model=Problem)
+@router.get("/{problem_id}", response_model=Problem, dependencies=_limited)
 async def get_problem(problem_id: int):
     """Fetch from local DB. For LeetCode problems use /from-number."""
     p = get_problem_by_id(problem_id)
